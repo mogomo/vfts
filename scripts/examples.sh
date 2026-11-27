@@ -223,6 +223,47 @@ if [ -x build/tools/vfts_broker ] && command -v curl > /dev/null; then
     kill $bp 2> /dev/null; wait $bp 2> /dev/null
 fi
 
+ex "refresh_docs: a copy of every document's text in the node cache, for gets and searches with their documents" \
+"CALL vfts.refresh_docs('notes');"
+
+if [ -x build/tools/vfts_broker ] && command -v curl > /dev/null; then
+    cdir=$(q1 "SELECT REGEXP_REPLACE(storage_path, '/Catalog\$', '') FROM v_monitor.disk_storage WHERE storage_usage = 'CATALOG' LIMIT 1")/vfts
+    show() {   # what, port, path, body, expected part of the answer
+        echo "curl -s -XPOST localhost:$2/$I/$3 -d '$4'"
+        local r; r=$(curl -s -m 30 -XPOST "localhost:$2/$I/$3" -d "$4")
+        echo "   $r"
+        case "$r" in *"$5"*) ;; *) FAILS=$((FAILS + 1)) ;; esac
+    }
+    for docs in store direct input; do
+        case $docs in
+            store) what="the document store, through the tserve statement" ;;
+            direct) what="the document store, read by the broker itself while the user's tserve statement runs" ;;
+            input) what="the source table's rows, read by the tserve statement when it starts (no store needed)" ;;
+        esac
+        echo; echo "-- documents through vfts_broker, --docs $docs: $what"
+        extra="--docs $docs"; [ $docs = direct ] && extra="--docs direct --cache-dir $cdir"
+        if [ $docs = direct ]; then echo "build/tools/vfts_broker --port 9398 --schema $S --mode serve --docs direct --cache-dir <catalog>/vfts &"
+        else echo "build/tools/vfts_broker --port 9398 --schema $S --mode serve $extra &"; fi
+        # shellcheck disable=SC2086
+        build/tools/vfts_broker --port 9398 --schema "$S" --mode serve $extra > /dev/null 2>&1 &
+        bp=$!
+        sleep 2
+        show "_mget" 9398 _mget '{"ids": [1, 4, 99]}' '"docs"'
+        [ $docs != direct ] && show "fetch" 9398 _search '{"query": "indemn*", "fetch": true, "k": 2}' '"body"'
+        kill $bp 2> /dev/null; wait $bp 2> /dev/null
+    done
+    echo; echo "-- a new document through vfts_broker (POST /<index>/_doc, group commit), found at once through the live view"
+    echo "build/tools/vfts_broker --port 9397 --schema $S --mode sql --view live &"
+    build/tools/vfts_broker --port 9397 --schema "$S" --mode sql --view live > /dev/null 2>&1 &
+    bp=$!
+    sleep 1
+    show "_doc" 9397 _doc '{"id": 7, "body": "Signed contract: the indemnity clause is final."}' '"created"'
+    show "found" 9397 _search '{"query": "\"indemnity clause\""}' '"id": 7'
+    kill $bp 2> /dev/null; wait $bp 2> /dev/null
+fi
+
+ex "drop_docs: remove the document store" "CALL vfts.drop_docs('notes');"
+
 ex "drop_attribute" "CALL vfts.drop_attribute('notes', 'owner');" \
 "SELECT COUNT(*) AS attributes FROM vfts.attributes a JOIN vfts.indexes i USING (index_id) WHERE i.index_name = 'notes';"
 
