@@ -1659,7 +1659,7 @@ BEGIN
     IF got <> want THEN
         RAISE EXCEPTION 'vfts.refresh_docs: the store of index % was written on % of % nodes', nm, got, want;
     END IF;
-    RAISE NOTICE 'vfts: document store of index % written in % s', nm, ROUND(EXTRACT(EPOCH FROM CLOCK_TIMESTAMP() - t0), 1);
+    RAISE NOTICE 'vfts: document store of index % written in % s', nm, TO_CHAR(EXTRACT(EPOCH FROM CLOCK_TIMESTAMP() - t0), 'FM999990.0');
 END;
 $$;
 
