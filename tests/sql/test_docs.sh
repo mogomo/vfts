@@ -54,7 +54,7 @@ bp=$!
 sleep 1
 for i in $(seq 1 20); do post "$port" _doc "{\"id\": $((800000 + i)), \"body\": \"zulu yankee $i\"}" > /tmp/vf_dc_w.$$.$i & done
 wait $(jobs -p | grep -v "^$bp$") 2> /dev/null
-expect "_doc: 20 acknowledged" "$(cat /tmp/vf_dc_w.$$.* | grep -c '"created"')" "20"
+expect "_doc: 20 acknowledged" "$(cat /tmp/vf_dc_w.$$.* | grep -o '"created"' | wc -l | tr -d ' ')" "20"
 expect "_doc: rows in the table" "$(q "SELECT COUNT(*) FROM vf_dc.docs WHERE doc_id > 800000 AND doc_id < 900000")" "20"
 expect "_doc: found through the live view" "$(post "$port" _search '{"query": "yankee", "k": 50}' | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["hits"]))')" "20"
 expect "_doc: a bad body" "$(post "$port" _doc '{"body": "no id"}' | grep -c error)" "1"

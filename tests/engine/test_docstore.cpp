@@ -5,6 +5,7 @@
 #include "../../src/engine/cache.h"
 #include "../../src/engine/docstore.h"
 
+#include <algorithm>
 #include <fcntl.h>
 #include <random>
 #include <sys/stat.h>
@@ -52,7 +53,7 @@ int main()
     CHECK_EQ(bad, 0);
     std::string_view t;
     CHECK(!ds->get(-5001, t));
-    CHECK(!ds->get(1, t));                      // between two ids
+    CHECK(!ds->get(2, t));                      // between two ids (1 and 4)
     CHECK(!ds->get(3 * 20000 - 5000, t));       // after the last
     CHECK(open_docstore(root, "idx") == ds);    // mapped once
 
