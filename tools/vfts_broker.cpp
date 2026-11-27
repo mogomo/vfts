@@ -376,7 +376,9 @@ class SqlLane : public Lane {
     // the text as one output line: backslash, newline, tab and carriage return escaped in SQL ...
     std::string esc_col(const std::string &c) const
     {
-        return "REPLACE(REPLACE(REPLACE(REPLACE(" + c + ", E'\\\\', E'\\\\\\\\'), E'\\n', E'\\\\n'), E'\\t', E'\\\\t'), E'\\r', E'\\\\r')";
+        // (a cast first: Vertica sizes each REPLACE for the worst case, and four of them on a
+        // LONG VARCHAR(32000000) would exceed its 32 MB limit; texts up to 2 MB are kept whole)
+        return "REPLACE(REPLACE(REPLACE(REPLACE((" + c + ")::LONG VARCHAR(2000000), E'\\\\', E'\\\\\\\\'), E'\\n', E'\\\\n'), E'\\t', E'\\\\t'), E'\\r', E'\\\\r')";
     }
     // ... and back, into JSON
     static void unesc_json(std::string &o, const std::string &s, std::size_t from)
