@@ -17,7 +17,11 @@
 //           a new row of the index's source table, acknowledged after its COPY committed
 //           (group commit: [--writers 1] sessions, [--write-batch 4096] documents per COPY)
 // Documents in --mode serve come from the index's document store (vfts.refresh_docs; tserve
-// requests 3 and 4), in --mode sql from the source table (a statement per batch).
+// requests 3 and 4), in --mode sql from the source table (a statement per batch). With
+// --docs direct --cache-dir <dir> (serve), the broker reads _mget's documents from the store
+// itself, without a frame to tserve, while one of the user's tserve statements on the index runs
+// (the statement is the proof that Vertica accepted the user's access to the index's view), and
+// only for an index whose access mode is open.
 //
 // Every user gets their own Vertica sessions: the credentials of the request (HTTP Basic) are the
 // ones vsql logs in with, so Vertica checks the password, the grants, the access policies and the
@@ -64,6 +68,8 @@
 #include <thread>
 #include <vector>
 
+#include "../src/engine/docstore.h"
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -83,6 +89,8 @@ struct Config {
     int workers = 0;                // serve: search threads per statement (0: one per core)
     int writers = 1;                // _doc: write sessions per user and index (group commit)
     int write_batch = 4096;         // _doc: documents per COPY at most
+    bool docs_direct = false;       // serve, --docs direct: _mget read from the document store by the broker itself
+    std::string cache_dir;          // --cache-dir: the node cache directory (for --docs direct)
 } cfg;
 
 // ------------------------------------------------------------------ small helpers
@@ -793,17 +801,77 @@ class ServeLane : public Lane {
     std::vector<std::unique_ptr<Channel>> ch_;
     std::atomic<std::uint64_t> rr_{0};
     std::string error_;
+    // --docs direct: the document store, read by the broker for this user while one of the user's
+    // tserve statements on the index runs (Vertica accepted the user's login and SELECT on the
+    // index's view for it, as for every search), and only for an index whose access mode is open
+    bool direct_ = false;
+    std::shared_ptr<const vfts::DocStore> store_;
+    Clock::time_point store_checked_{};
+
+    // the store, mapped again when the file changed (checked once a second)
+    std::shared_ptr<const vfts::DocStore> store()
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        const auto now = Clock::now();
+        if (!store_ || now - store_checked_ > std::chrono::seconds(1)) {
+            store_ = vfts::open_docstore(cfg.cache_dir, index_);
+            store_checked_ = now;
+        }
+        return store_;
+    }
+
+    bool authorized(std::string &why)
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        for (auto &c : ch_) if (c->alive()) return true;
+        // no running statement: start one again (it checks the user's access again)
+        try { ch_[0].reset(new Channel(index_, user_, password_)); return true; }
+        catch (const std::exception &e) { why = e.what(); return false; }
+    }
 
 public:
     ServeLane(std::string index, std::string user, std::string password)
         : index_(std::move(index)), user_(std::move(user)), password_(std::move(password))
     {
-        try { for (int i = 0; i < cfg.channels; ++i) ch_.emplace_back(new Channel(index_, user_, password_)); }
-        catch (const std::exception &e) { error_ = e.what(); }
+        try {
+            for (int i = 0; i < cfg.channels; ++i) ch_.emplace_back(new Channel(index_, user_, password_));
+            if (cfg.docs_direct) {
+                Session s(user_, password_);
+                std::vector<std::string> lines;
+                s.run("SELECT COALESCE(access, 'open') FROM vfts.indexes WHERE index_name = " + sql_lit(index_) + ";", lines);
+                direct_ = !lines.empty() && lines[0] == "open";
+            }
+        } catch (const std::exception &e) { error_ = e.what(); }
     }
     std::string error() override { std::lock_guard<std::mutex> l(mu_); return error_; }
     void submit(const std::shared_ptr<Pending> &p) override
     {
+        if (p->op == 3 && direct_) {
+            std::string why;
+            if (!authorized(why)) { p->finish(503, "{\"error\": \"" + json_escape(why) + "\"}"); return; }
+            std::shared_ptr<const vfts::DocStore> ds;
+            try { ds = store(); } catch (const std::exception &e) { p->finish(500, "{\"error\": \"" + json_escape(e.what()) + "\"}"); return; }
+            if (!ds) { p->finish(400, "{\"error\": \"index " + json_escape(index_) + " has no document store: run CALL vfts.refresh_docs('" + json_escape(index_) + "')\"}"); return; }
+            std::string body = "{\"docs\": [";
+            bool first = true;
+            const char *q = p->query.c_str();
+            while (*q) {
+                char *e;
+                const long long id = std::strtoll(q, &e, 10);
+                if (e == q) break;
+                q = *e ? e + 1 : e;
+                std::string_view t;
+                if (!ds->get(id, t)) continue;
+                char item[64];
+                std::snprintf(item, sizeof item, "%s{\"id\": %lld, \"body\": \"", first ? "" : ", ", id);
+                body += item;
+                json_append(body, t.data(), t.size());
+                body += "\"}";
+                first = false;
+            }
+            p->finish(200, body + "]}");
+            return;
+        }
         Channel *c;
         {
             std::lock_guard<std::mutex> l(mu_);
@@ -1083,6 +1151,12 @@ int main(int argc, char **argv)
     cfg.workers = std::max(0, std::atoi(opt(argc, argv, "--workers", "0")));
     cfg.writers = std::max(1, std::atoi(opt(argc, argv, "--writers", "1")));
     cfg.write_batch = std::max(1, std::atoi(opt(argc, argv, "--write-batch", "4096")));
+    cfg.docs_direct = std::string(opt(argc, argv, "--docs", "serve")) == "direct";
+    cfg.cache_dir = opt(argc, argv, "--cache-dir", "");
+    if (cfg.docs_direct && (!cfg.serve || cfg.cache_dir.empty() || cfg.cache_dir[0] != '/')) {
+        std::fprintf(stderr, "--docs direct needs --mode serve and --cache-dir <the node cache directory>\n");
+        return 2;
+    }
     cfg.socket_path = opt(argc, argv, "--socket", ("/tmp/vfts_broker." + std::to_string(cfg.port) + ".sock").c_str());
     if (cfg.serve) acceptor.start();
     if (!safe_name(cfg.schema) || (cfg.view != "snap" && cfg.view != "live")) { std::fprintf(stderr, "bad --schema or --view\n"); return 2; }
