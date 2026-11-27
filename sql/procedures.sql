@@ -1625,3 +1625,52 @@ BEGIN
     RAISE NOTICE 'vfts: attribute % of index % dropped (files removed on % nodes of this subcluster)', attr, nm, n;
 END;
 $$;
+
+-- ------------------------------------------------------------------ document store (src/engine/docstore.h)
+
+-- Copies every document's text into the document store of each node's cache, so that tserve (and
+-- vfts_broker in --mode serve) returns hits with their text and reads documents by id without a
+-- SQL statement per request. A snapshot: changes of the table after it are not in the store until
+-- the next refresh_docs (a hit of the live tail that the store lacks comes without its text).
+-- One node only in this version (on a cluster every node would need every document); an index
+-- with access policies is refused (every document would need a check of its own).
+CREATE OR REPLACE PROCEDURE vfts.refresh_docs(nm VARCHAR) LANGUAGE PLvSQL AS $$
+DECLARE
+    iid INT; src VARCHAR(300); idc VARCHAR(128); txc VARCHAR(128); cdir VARCHAR(1024); acc VARCHAR(256);
+    want INT; got INT; rws INT; byts INT; t0 TIMESTAMPTZ; params VARCHAR(2000);
+BEGIN
+    SELECT index_id, source_table, id_col, text_col, cache_dir, access INTO iid, src, idc, txc, cdir, acc
+      FROM vfts.indexes WHERE index_name = nm;
+    IF iid IS NULL THEN
+        RAISE EXCEPTION 'vfts.refresh_docs: index % does not exist', nm;
+    END IF;
+    IF acc IS NOT NULL AND acc <> 'open' THEN
+        RAISE EXCEPTION 'vfts.refresh_docs: index % has access policies (access %): documents are served only for an index without them', nm, acc;
+    END IF;
+    want := (SELECT COUNT(*) FROM (SELECT vfts.tnode(k) OVER(PARTITION NODES) FROM vfts.probe) n);
+    IF want <> 1 THEN
+        RAISE EXCEPTION 'vfts.refresh_docs: the document store needs a database of one node in this version (this subcluster has % nodes)', want;
+    END IF;
+    t0 := CLOCK_TIMESTAMP();
+    params := 'index=' || QUOTE_LITERAL(nm) || ', version=' || (EXTRACT(EPOCH FROM t0)::INT)::VARCHAR
+           || CASE WHEN cdir IS NULL THEN '' ELSE ', cache_dir=' || QUOTE_LITERAL(cdir) END;
+    got := EXECUTE 'SELECT /*+LABEL(vfts_docs)*/ COUNT(*) FROM (SELECT vfts.tdocs(' || idc || ', ' || txc || ' USING PARAMETERS ' || params
+        || ') OVER(PARTITION NODES) FROM ' || src || ') d WHERE status = ''loaded''';
+    IF got <> want THEN
+        RAISE EXCEPTION 'vfts.refresh_docs: the store of index % was written on % of % nodes', nm, got, want;
+    END IF;
+    RAISE NOTICE 'vfts: document store of index % written in % s', nm, ROUND(EXTRACT(EPOCH FROM CLOCK_TIMESTAMP() - t0), 1);
+END;
+$$;
+
+-- Removes the document store of an index from the nodes of the session's subcluster.
+CREATE OR REPLACE PROCEDURE vfts.drop_docs(nm VARCHAR) LANGUAGE PLvSQL AS $$
+DECLARE
+    cdir VARCHAR(1024); n INT; params VARCHAR(2000);
+BEGIN
+    cdir := (SELECT MAX(cache_dir) FROM vfts.indexes WHERE index_name = nm);
+    params := 'index=' || QUOTE_LITERAL(nm) || ', remove=true' || CASE WHEN cdir IS NULL THEN '' ELSE ', cache_dir=' || QUOTE_LITERAL(cdir) END;
+    n := EXECUTE 'SELECT COUNT(*) FROM (SELECT vfts.tdocs(k, NULL::LONG VARCHAR USING PARAMETERS ' || params || ') OVER(PARTITION NODES) FROM vfts.probe) d';
+    RAISE NOTICE 'vfts: document store of index % removed on % nodes', nm, n;
+END;
+$$;

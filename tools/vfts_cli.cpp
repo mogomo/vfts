@@ -17,6 +17,7 @@
 // search prints the latency of every query over R runs (best run per query) as percentiles, and
 // with --run writes "qid doc_id rank score" lines (TREC-like) for relevance evaluation.
 #include "../src/engine/builder.h"
+#include "../src/engine/expand.h"
 #include "../src/engine/cache.h"
 #include "../src/engine/merge.h"
 #include "../src/engine/query.h"
@@ -29,6 +30,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -396,6 +398,70 @@ static int explain(int argc, char **argv)
     return 0;
 }
 
+// vfts_cli terms <cache_dir> <index> <prefix|wildcard|fuzzy|stem> <pattern> [--edits N]
+// Every term of the index's dictionary that the pattern matches (the normalized, exact terms),
+// one per line, fewest edits first, then most documents: what a prefix, wildcard or fuzzy word
+// expands to, or (stem) the terms of a word's stem group, as mode=stem searches them. Used to give
+// other engines the same expansion where they have no form for it (MongoDB Search's span queries
+// take terms of one field only).
+static int terms(int argc, char **argv)
+{
+    auto li = open_index(argv[2], argv[3], 0);
+    const std::string kind = argv[4], p = argv[5];
+    const int edits = std::atoi(opt(argc, argv, "--edits", "2"));
+    std::map<std::string, std::pair<int, std::uint64_t>> cand;
+    std::vector<std::uint32_t> pat, txt;
+    to_code_points(p, pat);
+    const std::string pre = kind == "prefix" ? p : kind == "wildcard" ? literal_prefix(p) : std::string();
+    std::string key;
+    if (kind == "stem") {
+        const AnalyzerOptions ao = parse_opts(li->options);
+        Stemmer st;
+        key = stem_key(lang_info(ao.default_lang).code, st.stem(p, ao.default_lang, ao.case_sensitive));
+    }
+    for (const SegmentRef &r : li->refs) {
+        const Segment &seg = *r.seg;
+        if (kind == "stem") {
+            const std::int64_t exact = seg.find_term(p);
+            if (exact >= 0) cand[p].second += seg.info(static_cast<std::uint32_t>(exact)).df;
+            const std::int64_t e = seg.find_stem(key);
+            if (e < 0) continue;
+            std::uint32_t c;
+            const std::uint32_t *ids = seg.stem_terms_at(static_cast<std::uint32_t>(e), c);
+            for (std::uint32_t i = 0; i < c; ++i)
+                if (static_cast<std::int64_t>(ids[i]) != exact) cand[std::string(seg.term(ids[i]))].second += seg.info(ids[i]).df;
+            continue;
+        }
+        if (kind == "fuzzy") {
+            fuzzy_terms(seg.n_terms(), [&](std::uint32_t t) { return seg.term(t); },
+                        [&](std::string_view x) { return seg.lower_bound(x); }, pat, edits, pre,
+                        [&](std::uint32_t t, std::string_view term, int dist) {
+                            auto &c = cand[std::string(term)];
+                            c.first = dist;
+                            c.second += seg.info(t).df;
+                        });
+            continue;
+        }
+        for (std::uint32_t t = seg.lower_bound(pre); t < seg.n_terms(); ++t) {
+            const std::string_view term = seg.term(t);
+            if (term.compare(0, pre.size(), pre) != 0) break;
+            if (kind == "wildcard") {
+                to_code_points(term, txt);
+                if (!wildcard_match(pat, txt)) continue;
+            }
+            cand[std::string(term)].second += seg.info(t).df;
+        }
+    }
+    std::vector<std::pair<std::string, std::pair<int, std::uint64_t>>> v(cand.begin(), cand.end());
+    std::sort(v.begin(), v.end(), [](const auto &x, const auto &y) {
+        if (x.second.first != y.second.first) return x.second.first < y.second.first;
+        if (x.second.second != y.second.second) return x.second.second > y.second.second;
+        return x.first < y.first;
+    });
+    for (const auto &e : v) std::printf("%s\n", e.first.c_str());
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     try {
@@ -403,6 +469,7 @@ int main(int argc, char **argv)
         if (argc >= 5 && std::strcmp(argv[1], "merge") == 0) return merge(argc, argv);
         if (argc >= 5 && std::strcmp(argv[1], "search") == 0) return search(argc, argv);
         if (argc >= 3 && std::strcmp(argv[1], "explain") == 0) return explain(argc, argv);
+        if (argc >= 6 && std::strcmp(argv[1], "terms") == 0) return terms(argc, argv);
         if (argc >= 3 && std::strcmp(argv[1], "tokens") == 0) return tokens(argc, argv);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "vfts_cli: %s\n", e.what());

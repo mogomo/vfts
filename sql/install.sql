@@ -203,6 +203,7 @@ CREATE OR REPLACE TRANSFORM FUNCTION vfts.tdrop    AS LANGUAGE 'C++' NAME 'TDrop
 CREATE OR REPLACE TRANSFORM FUNCTION vfts.tcaches  AS LANGUAGE 'C++' NAME 'TCachesFactory'  LIBRARY vfts.vfts :fenced;
 CREATE OR REPLACE TRANSFORM FUNCTION vfts.tattr    AS LANGUAGE 'C++' NAME 'TAttrIntFactory'  LIBRARY vfts.vfts :fenced;
 CREATE OR REPLACE TRANSFORM FUNCTION vfts.tattr    AS LANGUAGE 'C++' NAME 'TAttrTextFactory' LIBRARY vfts.vfts :fenced;
+CREATE OR REPLACE TRANSFORM FUNCTION vfts.tdocs    AS LANGUAGE 'C++' NAME 'TDocsFactory'    LIBRARY vfts.vfts :fenced;
 
 GRANT USAGE ON SCHEMA vfts TO PUBLIC;
 GRANT SELECT ON vfts.indexes, vfts.segments, vfts.index_stats, vfts.probe, vfts.attributes TO PUBLIC;

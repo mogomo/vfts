@@ -17,10 +17,15 @@
 //   request   u32 length, u32 id, query (UTF-8, length - 4 bytes)
 //   response  u32 length, u32 id, i32 n, n x (i64 doc_id, f32 score)   n = -1: an error message follows
 // A request whose text starts with the byte 0 carries options (attributes, attribute.h):
-//   0, u8 op (0 search, 1 count, 2 count by), u32 k (0: the statement's k), u16 length + filter,
-//   u16 length + by (the attribute to count by), then the query
+//   0, u8 op (0 search, 1 count, 2 count by, 3 get, 4 search and fetch), u32 k (0: the
+//   statement's k), u16 length + filter, u16 length + by (the attribute to count by), then the query
 //   response of a search: as above; of a count: i32 n buckets, n x (u64 count, u16 length + value)
 //   (a count: one bucket with an empty value; count by: one per value with matches, value order)
+//   get: the query is doc_ids separated by commas; search and fetch: a search whose hits carry
+//   their text. Both answer n x (i64 doc_id, f32 score, u32 length + text) from the index's
+//   document store (src/engine/docstore.h, made by vfts.refresh_docs), as it was mapped when the
+//   statement started; a get leaves out the ids the store does not have. Only for an index whose
+//   access mode is open (with a row access policy every document would need a check of its own).
 //
 // The searches run on `workers` threads (default: one per core) that this statement starts and
 // joins before it ends; each search uses one thread, each count (unless threads is given) its fair
@@ -29,6 +34,7 @@
 #include "search_options.h"
 #include "view_input.h"
 #include "../engine/analyzer.h"
+#include "../engine/docstore.h"
 
 #include <poll.h>
 #include <sys/socket.h>
@@ -84,7 +90,7 @@ Request decode(const std::string &b)
         at += l;
     }
     r.query = b.substr(at);
-    if (r.op > 2) fail("unknown request kind " + std::to_string(r.op));
+    if (r.op > 4) fail("unknown request kind " + std::to_string(r.op));
     if ((r.op == 2) != !r.by.empty()) fail(r.op == 2 ? "count by: attribute missing" : "by: only with count by");
     if (r.k > 1000000) fail("k must be 1 to 1000000");
     return r;
@@ -132,6 +138,15 @@ private:
     std::size_t bytes_ = 0;
     const std::size_t max_;
 };
+
+void append_doc(std::string &frame, std::int64_t id, float score, std::string_view text)
+{
+    const std::uint32_t l = static_cast<std::uint32_t>(text.size());
+    frame.append(reinterpret_cast<const char *>(&id), 8);
+    frame.append(reinterpret_cast<const char *>(&score), 4);
+    frame.append(reinterpret_cast<const char *>(&l), 4);
+    frame.append(text.data(), text.size());
+}
 
 bool write_all(int fd, const char *p, std::size_t n)
 {
@@ -196,6 +211,11 @@ private:
         std::unique_ptr<vfts::Searcher> sp = v.searcher(*li);
         vfts::Searcher &searcher = *sp;
         searcher.ready();
+        // the document store as of the start of the statement (a snapshot, as the searches are)
+        const std::shared_ptr<const vfts::DocStore> docs = li->access == "open" || li->access.empty() ? vfts::open_docstore(cache_dir, index) : nullptr;
+        const std::string no_docs = li->access == "open" || li->access.empty()
+            ? "index " + index + " has no document store: run CALL vfts.refresh_docs('" + index + "')"
+            : "documents are served only for an index without access policies (access " + li->access + ")";
 
         const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0) fail("socket: " + std::string(std::strerror(errno)));
@@ -233,9 +253,25 @@ private:
                     std::int32_t n;
                     try {
                         Request r = decode(j.query);
+                        if (r.op == 3) {    // get: no search
+                            if (!docs) fail(no_docs);
+                            n = 0;
+                            const char *p = r.query.c_str();
+                            while (*p) {
+                                char *end;
+                                const long long id = std::strtoll(p, &end, 10);
+                                if (end == p) fail("get: doc_ids separated by commas");
+                                std::string_view t;
+                                if (docs->get(id, t)) { append_doc(frame, id, 0.0f, t); ++n; }
+                                p = end;
+                                while (*p == ',' || *p == ' ') ++p;
+                            }
+                            goto answer;
+                        }
                         vfts::SearchOptions ro = o;
                         if (r.k) ro.k = r.k;
-                        if (r.op != 0) ro.threads = count_threads;
+                        if (r.op != 0 && r.op != 4) ro.threads = count_threads;
+                        if (r.op == 4 && !docs) fail(no_docs);
                         AttrSearch as;
                         as.open(cache_dir, index, r.filter.empty() ? stmt_filter : r.filter, r.by);
                         std::string ckey;
@@ -254,6 +290,16 @@ private:
                             for (const vfts::Hit &h : hits) {
                                 frame.append(reinterpret_cast<const char *>(&h.doc_id), 8);
                                 frame.append(reinterpret_cast<const char *>(&h.score), 4);
+                            }
+                        } else if (r.op == 4) {
+                            const std::vector<vfts::Hit> hits = searcher.search(r.query, ro, analyzer);
+                            n = 0;
+                            for (const vfts::Hit &h : hits) {
+                                std::string_view t;
+                                // a hit of the live tail that the store does not have yet: its id and score, no text
+                                if (!docs->get(h.doc_id, t)) t = std::string_view();
+                                append_doc(frame, h.doc_id, h.score, t);
+                                ++n;
                             }
                         } else if (r.op == 1) {
                             const std::uint64_t c = searcher.count(r.query, ro, analyzer);

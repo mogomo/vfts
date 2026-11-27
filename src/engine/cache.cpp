@@ -565,7 +565,7 @@ void drop_cache(const std::string &cache_dir, const std::string &index)
     if (!d) return;
     while (dirent *e = ::readdir(d)) {
         const std::string n = e->d_name;
-        if (n == "ACTIVE" || n == "INDEX_ID" || n.rfind("seg_", 0) == 0 || n.rfind("gen_", 0) == 0 || n.rfind("attr_", 0) == 0)
+        if (n == "ACTIVE" || n == "INDEX_ID" || n.rfind("seg_", 0) == 0 || n.rfind("gen_", 0) == 0 || n.rfind("attr_", 0) == 0 || n.rfind("docs_", 0) == 0)
             ::unlink((dir + "/" + n).c_str());
     }
     ::closedir(d);
@@ -574,7 +574,7 @@ void drop_cache(const std::string &cache_dir, const std::string &index)
 
 static bool vfts_file(const std::string &n)
 {
-    return n == "ACTIVE" || n == "INDEX_ID" || n.rfind("seg_", 0) == 0 || n.rfind("gen_", 0) == 0 || n.rfind("attr_", 0) == 0;
+    return n == "ACTIVE" || n == "INDEX_ID" || n.rfind("seg_", 0) == 0 || n.rfind("gen_", 0) == 0 || n.rfind("attr_", 0) == 0 || n.rfind("docs_", 0) == 0;
 }
 
 std::vector<CacheDirEntry> list_caches(const std::string &cache_dir)

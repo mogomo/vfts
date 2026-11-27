@@ -10,6 +10,14 @@
 // Request:  POST /<index>/_count   {"query": "<vfts query>"[, "filter": "<filter>"][, "by": "<attribute>"]}
 // Response: {"count": <n>}, or with by: {"buckets": [{"value": "<v>", "count": <n>}, ...]}
 // filter and by: the index's attributes (README: Attributes).
+// Request:  POST /<index>/_search  {..., "fetch": true}  the hits with their text ("body")
+// Request:  POST /<index>/_mget    {"ids": [<doc_id>, ...]}  -> {"docs": [{"id": <doc_id>, "body": "<text>"}, ...]}
+//           (ids that do not exist are left out)
+// Request:  POST /<index>/_doc     {"id": <doc_id>, "body": "<text>"}  -> {"result": "created", ...}
+//           a new row of the index's source table, acknowledged after its COPY committed
+//           (group commit: [--writers 1] sessions, [--write-batch 4096] documents per COPY)
+// Documents in --mode serve come from the index's document store (vfts.refresh_docs; tserve
+// requests 3 and 4), in --mode sql from the source table (a statement per batch).
 //
 // Every user gets their own Vertica sessions: the credentials of the request (HTTP Basic) are the
 // ones vsql logs in with, so Vertica checks the password, the grants, the access policies and the
@@ -73,6 +81,8 @@ struct Config {
     std::string socket_path;        // the channel's Unix socket (serve)
     int channels = 1;               // serve: statements (sessions) per user and index
     int workers = 0;                // serve: search threads per statement (0: one per core)
+    int writers = 1;                // _doc: write sessions per user and index (group commit)
+    int write_batch = 4096;         // _doc: documents per COPY at most
 } cfg;
 
 // ------------------------------------------------------------------ small helpers
@@ -86,6 +96,55 @@ std::string json_escape(const std::string &s)
         else o += static_cast<char>(c);
     }
     return o;
+}
+
+// json_escape for long texts: runs without special characters are copied at once
+void json_append(std::string &o, const char *s, std::size_t n)
+{
+    std::size_t run = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c >= 0x20 && c != '"' && c != '\\') continue;
+        o.append(s + run, i - run);
+        run = i + 1;
+        if (c == '"' || c == '\\') { o += '\\'; o += static_cast<char>(c); }
+        else if (c == '\n') o += "\\n";
+        else if (c == '\t') o += "\\t";
+        else if (c == '\r') o += "\\r";
+        else { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+    }
+    o.append(s + run, n - run);
+}
+
+// The integers of "key": [1, 2, 3] in a flat JSON object, as "1,2,3"; false when there is none.
+bool json_ints(const std::string &j, const std::string &key, std::string &out)
+{
+    const std::string pat = "\"" + key + "\"";
+    std::size_t p = j.find(pat);
+    if (p == std::string::npos) return false;
+    p = j.find('[', p + pat.size());
+    const std::size_t e = p == std::string::npos ? p : j.find(']', p);
+    if (e == std::string::npos) return false;
+    out.clear();
+    const char *c = j.c_str() + p + 1, *end = j.c_str() + e;
+    while (c < end) {
+        char *x;
+        const long long v = std::strtoll(c, &x, 10);
+        if (x == c) { ++c; continue; }
+        if (!out.empty()) out += ',';
+        out += std::to_string(v);
+        c = x;
+    }
+    return !out.empty();
+}
+
+bool json_true(const std::string &j, const std::string &key)
+{
+    const std::size_t p = j.find("\"" + key + "\"");
+    if (p == std::string::npos) return false;
+    const std::size_t c = j.find(':', p);
+    const std::size_t v = c == std::string::npos ? c : j.find_first_not_of(" \t\r\n", c + 1);
+    return v != std::string::npos && j.compare(v, 4, "true") == 0;
 }
 
 void put_utf8(std::string &o, unsigned cp)
@@ -161,8 +220,8 @@ bool safe_name(const std::string &s)
 // ------------------------------------------------------------------ a request waiting for its answer
 
 struct Pending {
-    std::string query;
-    int op = 0;                 // 0 search, 1 count, 2 count by
+    std::string query;          // the query; for a get (op 3) the doc_ids, separated by commas
+    int op = 0;                 // 0 search, 1 count, 2 count by, 3 get, 4 search and fetch
     std::string filter, by;
     long k = 0;                 // 0: --k
     // requests with the same options can share one statement
@@ -281,6 +340,108 @@ class SqlLane : public Lane {
         return o + "'";
     }
 
+    // the source table of the index and its columns, from vfts.indexes (readable by every user)
+    std::string src_, idc_, txc_;
+    bool source(Session &s)
+    {
+        if (!src_.empty()) return true;
+        std::vector<std::string> lines;
+        if (!s.run("SELECT source_table, id_col, text_col FROM vfts.indexes WHERE index_name = " + lit(index_) + ";", lines)) return false;
+        for (const std::string &l : lines) {
+            const std::size_t a = l.find('\t'), b = a == std::string::npos ? a : l.find('\t', a + 1);
+            if (b == std::string::npos) continue;
+            src_ = l.substr(0, a); idc_ = l.substr(a + 1, b - a - 1); txc_ = l.substr(b + 1);
+        }
+        return !src_.empty();
+    }
+    // the text as one output line: backslash, newline, tab and carriage return escaped in SQL ...
+    std::string esc_col(const std::string &c) const
+    {
+        return "REPLACE(REPLACE(REPLACE(REPLACE(" + c + ", E'\\\\', E'\\\\\\\\'), E'\\n', E'\\\\n'), E'\\t', E'\\\\t'), E'\\r', E'\\\\r')";
+    }
+    // ... and back, into JSON
+    static void unesc_json(std::string &o, const std::string &s, std::size_t from)
+    {
+        std::string raw;
+        raw.reserve(s.size() - from);
+        for (std::size_t i = from; i < s.size(); ++i) {
+            if (s[i] != '\\' || i + 1 == s.size()) { raw += s[i]; continue; }
+            const char n = s[++i];
+            raw += n == 'n' ? '\n' : n == 't' ? '\t' : n == 'r' ? '\r' : n;
+        }
+        json_append(o, raw.data(), raw.size());
+    }
+
+    // gets (op 3: one statement with every id of the batch) and searches with their documents
+    // (op 4: tsearch joined to the source table); false when the session ended
+    bool documents(Session &s, std::vector<std::shared_ptr<Pending>> &batch)
+    {
+        std::vector<std::string> lines;
+        const auto fail_all = [&](int st, const std::string &e) { for (auto &p : batch) p->finish(st, "{\"error\": \"" + json_escape(e) + "\"}"); };
+        if (!source(s)) { fail_all(500, "index " + index_ + " not found in vfts.indexes"); return true; }
+        const Pending &b0 = *batch[0];
+        std::string sql;
+        if (b0.op == 3) {
+            std::string ids;
+            for (auto &p : batch) ids += (ids.empty() ? "" : ",") + p->query;
+            sql = "SELECT /*+LABEL(vfts_broker)*/ " + idc_ + ", " + esc_col(txc_) + " FROM " + src_ + " WHERE " + idc_ + " IN (" + ids + ");";
+        } else {
+            std::string qs;
+            for (std::size_t i = 0; i < batch.size(); ++i) {
+                std::string q = batch[i]->query;
+                for (char &c : q) if (c == '\n' || c == '\t' || c == '\r') c = ' ';
+                qs += std::to_string(i) + "\t" + q + "\n";
+            }
+            sql = "SELECT /*+LABEL(vfts_broker)*/ r.qid, r.doc_id, r.score, " + esc_col("d." + txc_) + " FROM (SELECT vfts.tsearch(* USING PARAMETERS index=" +
+                  lit(index_) + ", queries=" + lit(qs) + ", k=" + std::to_string(b0.k ? b0.k : cfg.k);
+            if (!b0.filter.empty()) sql += ", filter=" + lit(b0.filter);
+            for (const std::string &p : cfg.params) if (p.rfind("k=", 0) != 0) sql += ", " + p;
+            sql += ") OVER() FROM " + cfg.schema + "." + index_ + "_" + cfg.view + ") r JOIN " + src_ + " d ON d." + idc_ + " = r.doc_id ORDER BY r.qid, r.rank;";
+        }
+        const bool ok = s.run(sql, lines);
+        std::string err;
+        std::map<std::string, std::size_t> row_of;          // get: doc_id -> line
+        std::vector<std::string> hits(batch.size());
+        for (std::size_t li = 0; li < lines.size(); ++li) {
+            const std::string &l = lines[li];
+            const std::size_t a = l.find('\t');
+            if (a == std::string::npos) { if (err.empty() && !l.empty()) err = l; continue; }
+            if (b0.op == 3) { row_of[l.substr(0, a)] = li; continue; }
+            const std::size_t b = l.find('\t', a + 1), c = b == std::string::npos ? b : l.find('\t', b + 1);
+            if (c == std::string::npos) { if (err.empty()) err = l; continue; }
+            const std::size_t qi = std::strtoull(l.c_str(), nullptr, 10);
+            if (qi >= batch.size()) continue;
+            std::string &h = hits[qi];
+            if (!h.empty()) h += ", ";
+            h += "{\"id\": " + l.substr(a + 1, b - a - 1) + ", \"score\": " + l.substr(b + 1, c - b - 1) + ", \"body\": \"";
+            unesc_json(h, l, c + 1);
+            h += "\"}";
+        }
+        if (!ok) err = "the Vertica session ended";
+        if (!err.empty()) { fail_all(err.find("ERROR") != std::string::npos ? 400 : 500, err); return ok; }
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            if (b0.op == 4) { batch[i]->finish(200, "{\"batch\": " + std::to_string(batch.size()) + ", \"hits\": [" + hits[i] + "]}"); continue; }
+            std::string body = "{\"batch\": " + std::to_string(batch.size()) + ", \"docs\": [";
+            bool first = true;
+            const char *p = batch[i]->query.c_str();
+            while (*p) {
+                char *e;
+                const long long id = std::strtoll(p, &e, 10);
+                if (e == p) break;
+                p = *e ? e + 1 : e;
+                auto it = row_of.find(std::to_string(id));
+                if (it == row_of.end()) continue;
+                const std::string &l = lines[it->second];
+                body += std::string(first ? "" : ", ") + "{\"id\": " + std::to_string(id) + ", \"body\": \"";
+                unesc_json(body, l, l.find('\t') + 1);
+                body += "\"}";
+                first = false;
+            }
+            batch[i]->finish(200, body + "]}");
+        }
+        return true;
+    }
+
     void serve(int no)
     {
         std::unique_ptr<Session> s;
@@ -304,6 +465,10 @@ class SqlLane : public Lane {
                 }
             }
             if (!s) { for (auto &p : batch) p->finish(503, "{\"error\": \"" + json_escape(error_) + "\"}"); continue; }
+            if (batch[0]->op >= 3) {
+                if (!documents(*s, batch)) { std::fprintf(stderr, "session %d of %s ended; reconnecting\n", no, index_.c_str()); try { s.reset(new Session(user_, password_)); } catch (...) { s.reset(); } }
+                continue;
+            }
             std::string qs;
             for (std::size_t i = 0; i < batch.size(); ++i) {
                 std::string q = batch[i]->query;
@@ -487,6 +652,26 @@ class Channel {
                 if (p) {
                     if (n < 0) {
                         p->finish(400, "{\"error\": \"" + json_escape(buf.substr(at + 12, len - 8)) + "\"}");
+                    } else if (p->op >= 3) {
+                        // documents: (i64 doc_id, f32 score, u32 length, text)
+                        std::string body = p->op == 3 ? "{\"docs\": [" : "{\"hits\": [";
+                        std::size_t q = at + 12;
+                        char item[96];
+                        for (std::int32_t i = 0; i < n && q + 16 <= at + 4 + len; ++i) {
+                            std::int64_t doc;
+                            float sc;
+                            std::uint32_t tl;
+                            std::memcpy(&doc, buf.data() + q, 8);
+                            std::memcpy(&sc, buf.data() + q + 8, 4);
+                            std::memcpy(&tl, buf.data() + q + 12, 4);
+                            if (p->op == 3) std::snprintf(item, sizeof item, "%s{\"id\": %lld, \"body\": \"", i ? ", " : "", static_cast<long long>(doc));
+                            else std::snprintf(item, sizeof item, "%s{\"id\": %lld, \"score\": %.9g, \"body\": \"", i ? ", " : "", static_cast<long long>(doc), static_cast<double>(sc));
+                            body += item;
+                            json_append(body, buf.data() + q + 16, tl);
+                            body += "\"}";
+                            q += 16 + tl;
+                        }
+                        p->finish(200, body + "]}");
                     } else if (p->op != 0) {
                         // buckets: (u64 count, u16 length, value)
                         std::string body = p->op == 1 ? "{\"count\": " : "{\"buckets\": [";
@@ -633,8 +818,125 @@ public:
     }
 };
 
+// POST /<index>/_doc: new documents, written into the index's source table with group commit.
+// Each of the user's write sessions (--writers) takes every document that waits (up to
+// --write-batch) into one COPY, which commits; while it runs, the next documents wait for the next
+// COPY. A document is acknowledged after its COPY committed: from then on it is searchable through
+// the index's live view (and in the index after the next refresh). Vertica checks the user's
+// INSERT privilege on the table; rejected rows fail the whole COPY (ABORT ON ERROR).
+struct Write {
+    long long id = 0;
+    std::string body;
+    std::shared_ptr<Pending> done;
+};
+
+class WriteLane {
+    std::string index_, user_, password_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Write> queue_;
+    std::vector<std::thread> threads_;
+    std::atomic<int> ready_{0};
+    std::string error_, src_, idc_, txc_;
+
+    static void copy_field(std::string &o, const std::string &s)
+    {
+        // COPY's default delimiter | and escape \: a backslash before |, \ and line breaks
+        for (char c : s) {
+            if (c == '|' || c == '\\' || c == '\n' || c == '\r') o += '\\';
+            o += c;
+        }
+    }
+
+    void serve(int no)
+    {
+        std::unique_ptr<Session> s;
+        try {
+            s.reset(new Session(user_, password_));
+            std::vector<std::string> lines;
+            if (s->run("SELECT source_table, id_col, text_col FROM vfts.indexes WHERE index_name = " + sql_lit(index_) + ";", lines))
+                for (const std::string &l : lines) {
+                    const std::size_t a = l.find('\t'), b = a == std::string::npos ? a : l.find('\t', a + 1);
+                    if (b == std::string::npos) continue;
+                    std::lock_guard<std::mutex> g(mu_);
+                    src_ = l.substr(0, a); idc_ = l.substr(a + 1, b - a - 1); txc_ = l.substr(b + 1);
+                }
+            std::lock_guard<std::mutex> g(mu_);
+            if (src_.empty()) error_ = "index " + index_ + " not found in vfts.indexes";
+        } catch (const std::exception &e) {
+            std::lock_guard<std::mutex> l(mu_);
+            error_ = e.what();
+        }
+        ++ready_;
+        cv_.notify_all();
+        std::vector<std::string> lines;
+        for (;;) {
+            std::vector<Write> batch;
+            {
+                std::unique_lock<std::mutex> l(mu_);
+                cv_.wait(l, [&] { return !queue_.empty(); });
+                while (!queue_.empty() && batch.size() < static_cast<std::size_t>(cfg.write_batch)) {
+                    batch.push_back(std::move(queue_.front()));
+                    queue_.pop_front();
+                }
+            }
+            if (!s || !error_.empty()) { for (auto &w : batch) w.done->finish(503, "{\"error\": \"" + json_escape(error_) + "\"}"); continue; }
+            std::string sql = "COPY " + src_ + " (" + idc_ + ", " + txc_ + ") FROM STDIN DELIMITER '|' ABORT ON ERROR;\n";
+            for (const Write &w : batch) {
+                sql += std::to_string(w.id) + "|";
+                copy_field(sql, w.body);
+                sql += "\n";
+            }
+            sql += "\\.";
+            const auto t0 = Clock::now();
+            const bool ok = s->run(sql, lines);
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            std::string err;
+            for (const std::string &l : lines) if (l.find("ERROR") != std::string::npos) { err = l; break; }
+            if (!ok) err = "the Vertica session ended";
+            char took[64];
+            std::snprintf(took, sizeof took, "%.3f", ms);
+            for (Write &w : batch) {
+                if (!err.empty()) w.done->finish(400, "{\"error\": \"" + json_escape(err) + "\"}");
+                else w.done->finish(200, std::string("{\"result\": \"created\", \"id\": ") + std::to_string(w.id) + ", \"took\": " + took +
+                                             ", \"batch\": " + std::to_string(batch.size()) + "}");
+            }
+            if (!ok) { std::fprintf(stderr, "write session %d of %s ended; reconnecting\n", no, index_.c_str()); try { s.reset(new Session(user_, password_)); } catch (...) { s.reset(); } }
+        }
+    }
+
+public:
+    WriteLane(std::string index, std::string user, std::string password)
+        : index_(std::move(index)), user_(std::move(user)), password_(std::move(password))
+    {
+        for (int i = 0; i < cfg.writers; ++i) threads_.emplace_back([this, i] { serve(i); });
+        std::unique_lock<std::mutex> l(mu_);
+        cv_.wait(l, [&] { return ready_.load() == cfg.writers; });
+    }
+    ~WriteLane() { for (auto &t : threads_) t.detach(); }
+    std::string error() { std::lock_guard<std::mutex> l(mu_); return error_; }
+    void submit(Write w)
+    {
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            queue_.push_back(std::move(w));
+        }
+        cv_.notify_one();
+    }
+};
+
 std::mutex lanes_mu;
 std::map<std::string, std::unique_ptr<Lane>> lanes;     // key: user \x01 password \x01 index
+std::map<std::string, std::unique_ptr<WriteLane>> write_lanes;
+
+WriteLane *write_lane_for(const std::string &user, const std::string &password, const std::string &index)
+{
+    const std::string key = user + '\x01' + password + '\x01' + index;
+    std::lock_guard<std::mutex> l(lanes_mu);
+    auto it = write_lanes.find(key);
+    if (it == write_lanes.end()) it = write_lanes.emplace(key, std::unique_ptr<WriteLane>(new WriteLane(index, user, password))).first;
+    return it->second.get();
+}
 
 Lane *lane_for(const std::string &user, const std::string &password, const std::string &index)
 {
@@ -693,7 +995,10 @@ void connection(int fd)
         const std::size_t sl = path.find('/', 1);
         const std::string index = sl == std::string::npos ? "" : path.substr(1, sl - 1);
         const std::string action = sl == std::string::npos ? "" : path.substr(sl + 1);
-        if (!safe_name(index) || (action != "_search" && action != "_count")) { reply(fd, 404, "{\"error\": \"POST /<index>/_search\"}"); continue; }
+        if (!safe_name(index) || (action != "_search" && action != "_count" && action != "_mget" && action != "_doc")) {
+            reply(fd, 404, "{\"error\": \"POST /<index>/_search, _count, _mget or _doc\"}");
+            continue;
+        }
         std::string probe;
         if (action == "_count" && !json_string(body, "query", probe)) { reply(fd, 200, "{\"count\": 0}"); continue; }      // connection check of a load generator
         std::string user, password;
@@ -707,7 +1012,30 @@ void connection(int fd)
             password = up.substr(c + 1);
         }
         auto p = std::make_shared<Pending>();
-        if (!json_string(body, "query", p->query)) { reply(fd, 400, "{\"error\": \"body: {\\\"query\\\": \\\"...\\\"}\"}"); continue; }
+        if (action == "_doc") {     // a new document: {"id": <doc_id>, "body": "<text>"}
+            Write w;
+            const std::size_t ip = body.find("\"id\"");
+            const std::size_t ic = ip == std::string::npos ? ip : body.find(':', ip);
+            char *e = nullptr;
+            if (ic != std::string::npos) w.id = std::strtoll(body.c_str() + ic + 1, &e, 10);
+            if (ic == std::string::npos || e == body.c_str() + ic + 1 || !json_string(body, "body", w.body)) {
+                reply(fd, 400, "{\"error\": \"body: {\\\"id\\\": <doc_id>, \\\"body\\\": \\\"...\\\"}\"}");
+                continue;
+            }
+            WriteLane *wl = write_lane_for(user, password, index);
+            const std::string werr = wl->error();
+            if (!werr.empty()) { reply(fd, 401, "{\"error\": \"" + json_escape(werr) + "\"}"); continue; }
+            w.done = p;
+            wl->submit(std::move(w));
+            p->wait();
+            reply(fd, p->status, p->body);
+            continue;
+        }
+        if (action == "_mget") {    // documents by id: {"ids": [1, 2, 3]}
+            if (!json_ints(body, "ids", p->query)) { reply(fd, 400, "{\"error\": \"body: {\\\"ids\\\": [<doc_id>, ...]}\"}"); continue; }
+            p->op = 3;
+        } else if (!json_string(body, "query", p->query)) { reply(fd, 400, "{\"error\": \"body: {\\\"query\\\": \\\"...\\\"}\"}"); continue; }
+        if (action == "_search" && json_true(body, "fetch")) p->op = 4;
         json_string(body, "filter", p->filter);
         if (action == "_count") p->op = json_string(body, "by", p->by) ? 2 : 1;
         else if (json_string(body, "by", p->by)) { reply(fd, 400, "{\"error\": \"by: POST /<index>/_count\"}"); continue; }
@@ -753,6 +1081,8 @@ int main(int argc, char **argv)
     cfg.serve = mode == "serve";
     cfg.channels = std::max(1, std::atoi(opt(argc, argv, "--channels", "1")));
     cfg.workers = std::max(0, std::atoi(opt(argc, argv, "--workers", "0")));
+    cfg.writers = std::max(1, std::atoi(opt(argc, argv, "--writers", "1")));
+    cfg.write_batch = std::max(1, std::atoi(opt(argc, argv, "--write-batch", "4096")));
     cfg.socket_path = opt(argc, argv, "--socket", ("/tmp/vfts_broker." + std::to_string(cfg.port) + ".sock").c_str());
     if (cfg.serve) acceptor.start();
     if (!safe_name(cfg.schema) || (cfg.view != "snap" && cfg.view != "live")) { std::fprintf(stderr, "bad --schema or --view\n"); return 2; }
