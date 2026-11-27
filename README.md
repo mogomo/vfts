@@ -3581,10 +3581,11 @@ vtext with its own `./install.sh --uninstall --drop`, install vfts, and create t
 | `search.*`, `parallel.h` | BM25 top k (MaxScore, phrase and w/N bounds), counting, batches; the process-wide thread pool |
 | `cache.*`, `table_codec.*` | the per-node memory-mapped cache; segments to and from table rows |
 | `attribute.*` | attributes: their cache files, the filter language, the filter cache, codes per segment |
+| `docstore.*` | the document store (0.6.0): the texts in doc_id order, written by `tdocs`, memory-mapped by `tserve` and `vfts_broker` |
 | `snippet.*`, `md5.h`, `version.h` | snippets; MD5 for the access tokens; version |
 | **Vertica functions** `src/udx/` | thin adapters from the SDK to the engine |
 | `tsearch.cpp`, `tserve.cpp`, `tsnippet.cpp`, `tokenize.cpp`, `hybrid.cpp`, `tversion.cpp` | the search functions of the [Reference](#reference) |
-| `tbuild.cpp`, `tload.cpp`, `tmerge.cpp`, `nodes.cpp`, `tattr.cpp` | used by the procedures: build, load node caches, merge, node information, attribute files |
+| `tbuild.cpp`, `tload.cpp`, `tmerge.cpp`, `nodes.cpp`, `tattr.cpp`, `tdocs.cpp` | used by the procedures: build, load node caches, merge, node information, attribute files, document store |
 | `udx_common.h`, `search_options.h`, `view_input.h`, `library.cpp` | parameters and shared code; the views' rows and the access check; `tprobe.cpp`: scalar probes for the statement-cost measurements |
 | **SQL** `sql/` | `install.sql` (schema, tables, functions), `procedures.sql` (create_index, refresh_index, ...), `uninstall.sql` |
 | **Tools** `tools/` | `vfts_broker.cpp` (HTTP front end, `tserve` / batches), `httpload.cpp` (load generator of the benchmark), `vfts_cli.cpp` (the engine without Vertica: build, search, merge, explain) |
