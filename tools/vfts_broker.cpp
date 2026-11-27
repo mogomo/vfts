@@ -317,11 +317,22 @@ public:
 
 // ------------------------------------------------------------------ the sessions of one user for one index
 
+// What one HTTP connection keeps of the direct reads (--docs direct), so that a read takes no
+// lock shared with the other connections: checked again every 200 ms.
+struct DirectCache {
+    std::shared_ptr<const vfts::DocStore> store;
+    Clock::time_point checked{};
+    int status = 200;
+    std::string why;
+};
+
 class Lane {
 public:
     virtual ~Lane() = default;
     virtual std::string error() = 0;
     virtual void submit(const std::shared_ptr<Pending> &p) = 0;
+    // --docs direct: answers a get (ids separated by commas) at once; false when the lane does not read directly
+    virtual bool direct_get(const std::string &, DirectCache &, int &, std::string &) { return false; }
 };
 
 std::string sql_lit(const std::string &s)
@@ -844,34 +855,44 @@ public:
         } catch (const std::exception &e) { error_ = e.what(); }
     }
     std::string error() override { std::lock_guard<std::mutex> l(mu_); return error_; }
+    bool direct_get(const std::string &ids, DirectCache &c, int &status, std::string &body) override
+    {
+        if (!direct_) return false;
+        const auto now = Clock::now();
+        if (now - c.checked > std::chrono::milliseconds(200)) {
+            c.checked = now;
+            c.why.clear();
+            c.status = 200;
+            if (!authorized(c.why)) c.status = 503;
+            else {
+                try { c.store = store(); } catch (const std::exception &e) { c.status = 500; c.why = e.what(); }
+                if (c.status == 200 && !c.store) { c.status = 400; c.why = "index " + index_ + " has no document store: run CALL vfts.refresh_docs('" + index_ + "')"; }
+            }
+        }
+        status = c.status;
+        if (status != 200) { body = "{\"error\": \"" + json_escape(c.why) + "\"}"; return true; }
+        body = "{\"docs\": [";
+        bool first = true;
+        const char *q = ids.c_str();
+        while (*q) {
+            char *e;
+            const long long id = std::strtoll(q, &e, 10);
+            if (e == q) break;
+            q = *e ? e + 1 : e;
+            std::string_view t;
+            if (!c.store->get(id, t)) continue;
+            char item[64];
+            std::snprintf(item, sizeof item, "%s{\"id\": %lld, \"body\": \"", first ? "" : ", ", id);
+            body += item;
+            json_append(body, t.data(), t.size());
+            body += "\"}";
+            first = false;
+        }
+        body += "]}";
+        return true;
+    }
     void submit(const std::shared_ptr<Pending> &p) override
     {
-        if (p->op == 3 && direct_) {
-            std::string why;
-            if (!authorized(why)) { p->finish(503, "{\"error\": \"" + json_escape(why) + "\"}"); return; }
-            std::shared_ptr<const vfts::DocStore> ds;
-            try { ds = store(); } catch (const std::exception &e) { p->finish(500, "{\"error\": \"" + json_escape(e.what()) + "\"}"); return; }
-            if (!ds) { p->finish(400, "{\"error\": \"index " + json_escape(index_) + " has no document store: run CALL vfts.refresh_docs('" + json_escape(index_) + "')\"}"); return; }
-            std::string body = "{\"docs\": [";
-            bool first = true;
-            const char *q = p->query.c_str();
-            while (*q) {
-                char *e;
-                const long long id = std::strtoll(q, &e, 10);
-                if (e == q) break;
-                q = *e ? e + 1 : e;
-                std::string_view t;
-                if (!ds->get(id, t)) continue;
-                char item[64];
-                std::snprintf(item, sizeof item, "%s{\"id\": %lld, \"body\": \"", first ? "" : ", ", id);
-                body += item;
-                json_append(body, t.data(), t.size());
-                body += "\"}";
-                first = false;
-            }
-            p->finish(200, body + "]}");
-            return;
-        }
         Channel *c;
         {
             std::lock_guard<std::mutex> l(mu_);
@@ -1037,6 +1058,9 @@ void connection(int fd)
 {
     std::string buf;
     char tmp[65536];
+    std::string lane_key;
+    Lane *lane_c = nullptr;
+    DirectCache dcache;
     for (;;) {
         std::size_t he;
         while ((he = buf.find("\r\n\r\n")) == std::string::npos) {
@@ -1116,9 +1140,21 @@ void connection(int fd)
             }
         }
         if (p->filter.size() > 65000 || p->by.size() > 64) { reply(fd, 400, "{\"error\": \"filter or by too long\"}"); continue; }
-        Lane *lane = lane_for(user, password, index);
-        const std::string err = lane->error();
-        if (!err.empty()) { reply(fd, 401, "{\"error\": \"" + json_escape(err) + "\"}"); continue; }
+        // the lane of this connection's last request, without the lock of the lane map
+        const std::string key = user + '\x01' + password + '\x01' + index;
+        if (key != lane_key || !lane_c) {
+            lane_c = lane_for(user, password, index);
+            lane_key = key;
+            dcache = DirectCache();
+            const std::string err = lane_c->error();
+            if (!err.empty()) { lane_c = nullptr; reply(fd, 401, "{\"error\": \"" + json_escape(err) + "\"}"); continue; }
+        }
+        Lane *lane = lane_c;
+        if (p->op == 3) {
+            int st;
+            std::string out;
+            if (lane->direct_get(p->query, dcache, st, out)) { reply(fd, st, out); continue; }
+        }
         lane->submit(p);
         p->wait();
         reply(fd, p->status, p->body);
