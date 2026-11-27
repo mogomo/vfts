@@ -22,10 +22,15 @@
 //   response of a search: as above; of a count: i32 n buckets, n x (u64 count, u16 length + value)
 //   (a count: one bucket with an empty value; count by: one per value with matches, value order)
 //   get: the query is doc_ids separated by commas; search and fetch: a search whose hits carry
-//   their text. Both answer n x (i64 doc_id, f32 score, u32 length + text) from the index's
-//   document store (src/engine/docstore.h, made by vfts.refresh_docs), as it was mapped when the
-//   statement started; a get leaves out the ids the store does not have. Only for an index whose
-//   access mode is open (with a row access policy every document would need a check of its own).
+//   their text. Both answer n x (i64 doc_id, f32 score, u32 length + text); a get leaves out the
+//   ids it does not find. Where the documents come from (parameter docs):
+//     'store' (default)  the index's document store (src/engine/docstore.h, made by
+//                        vfts.refresh_docs), as it was mapped when the statement started; only for
+//                        an index whose access mode is open
+//     'input'            the source table's rows that the statement adds to the view as 'S' rows
+//                        (view_input.h; vfts_broker --docs input writes that statement): current
+//                        as of the start of the statement, read with the user's own SELECT (row
+//                        access policies apply), kept in memory while the statement runs
 //
 // The searches run on `workers` threads (default: one per core) that this statement starts and
 // joins before it ends; each search uses one thread, each count (unless threads is given) its fair
@@ -148,6 +153,51 @@ void append_doc(std::string &frame, std::int64_t id, float score, std::string_vi
     frame.append(text.data(), text.size());
 }
 
+// The documents of gets and fetches: the document store, or the 'S' rows of the input
+// (docs='input'), sorted by doc_id once when the statement starts.
+struct Docs {
+    std::shared_ptr<const vfts::DocStore> store;
+    bool input = false;
+    std::vector<std::int64_t> ids;              // ascending
+    std::vector<std::uint64_t> start, len;      // into text
+    std::string text;
+
+    bool ok() const { return store != nullptr || input; }
+
+    void from_input(ViewInput &v)
+    {
+        input = true;
+        const std::size_t n = v.doc_ids.size();
+        std::vector<std::uint32_t> order(n);
+        for (std::uint32_t i = 0; i < n; ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
+            return v.doc_ids[a] != v.doc_ids[b] ? v.doc_ids[a] < v.doc_ids[b] : a < b;
+        });
+        ids.reserve(n);
+        start.reserve(n);
+        len.reserve(n);
+        for (std::uint32_t i : order) {
+            if (!ids.empty() && ids.back() == v.doc_ids[i]) continue;     // a doc_id twice: the first row
+            ids.push_back(v.doc_ids[i]);
+            start.push_back(v.doc_off[i]);
+            len.push_back((i + 1 < n ? v.doc_off[i + 1] : v.doc_text.size()) - v.doc_off[i]);
+        }
+        text = std::move(v.doc_text);
+        std::vector<std::int64_t>().swap(v.doc_ids);
+        std::vector<std::uint64_t>().swap(v.doc_off);
+    }
+
+    bool get(std::int64_t id, std::string_view &t) const
+    {
+        if (store) return store->get(id, t);
+        const auto it = std::lower_bound(ids.begin(), ids.end(), id);
+        if (it == ids.end() || *it != id) return false;
+        const std::size_t i = static_cast<std::size_t>(it - ids.begin());
+        t = std::string_view(text.data() + start[i], len[i]);
+        return true;
+    }
+};
+
 bool write_all(int fd, const char *p, std::size_t n)
 {
     while (n) {
@@ -203,7 +253,14 @@ private:
         const bool request_cache = s.boolean("request_cache", true);
         AnswerCache answers(64u << 20);
 
+        // where gets and fetches find the documents: the index's document store (docs='store',
+        // made by vfts.refresh_docs), or the source table's rows that the statement adds to the
+        // view as 'S' rows (docs='input': current as of the start of the statement, and read
+        // with the user's own SELECT, so row access policies apply)
+        const std::string docs_src = s.text("docs", "store");
+        if (docs_src != "store" && docs_src != "input") fail("parameter docs must be 'store' or 'input'");
         ViewInput v;
+        v.take_docs = docs_src == "input";
         v.read(in, false);
         auto li = v.open(resolve_cache_dir(s), index, srv.getUserName());
         v.warn_long_tail(srv, s, index);
@@ -211,11 +268,16 @@ private:
         std::unique_ptr<vfts::Searcher> sp = v.searcher(*li);
         vfts::Searcher &searcher = *sp;
         searcher.ready();
-        // the document store as of the start of the statement (a snapshot, as the searches are)
-        const std::shared_ptr<const vfts::DocStore> docs = li->access == "open" || li->access.empty() ? vfts::open_docstore(cache_dir, index) : nullptr;
-        const std::string no_docs = li->access == "open" || li->access.empty()
-            ? "index " + index + " has no document store: run CALL vfts.refresh_docs('" + index + "')"
-            : "documents are served only for an index without access policies (access " + li->access + ")";
+        const bool open_access = li->access == "open" || li->access.empty();
+        Docs docs;
+        if (docs_src == "input") {
+            docs.from_input(v);
+        } else if (open_access) {
+            docs.store = vfts::open_docstore(cache_dir, index);   // as of the start of the statement
+        }
+        const std::string no_docs = docs_src == "input" ? std::string()
+            : open_access ? "index " + index + " has no document store: run CALL vfts.refresh_docs('" + index + "') (or serve with docs='input')"
+                          : "the document store serves only an index without access policies (access " + li->access + "): serve with docs='input'";
 
         const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0) fail("socket: " + std::string(std::strerror(errno)));
@@ -254,7 +316,7 @@ private:
                     try {
                         Request r = decode(j.query);
                         if (r.op == 3) {    // get: no search
-                            if (!docs) fail(no_docs);
+                            if (!docs.ok()) fail(no_docs);
                             n = 0;
                             const char *p = r.query.c_str();
                             while (*p) {
@@ -262,7 +324,7 @@ private:
                                 const long long id = std::strtoll(p, &end, 10);
                                 if (end == p) fail("get: doc_ids separated by commas");
                                 std::string_view t;
-                                if (docs->get(id, t)) { append_doc(frame, id, 0.0f, t); ++n; }
+                                if (docs.get(id, t)) { append_doc(frame, id, 0.0f, t); ++n; }
                                 p = end;
                                 while (*p == ',' || *p == ' ') ++p;
                             }
@@ -271,7 +333,7 @@ private:
                         vfts::SearchOptions ro = o;
                         if (r.k) ro.k = r.k;
                         if (r.op != 0 && r.op != 4) ro.threads = count_threads;
-                        if (r.op == 4 && !docs) fail(no_docs);
+                        if (r.op == 4 && !docs.ok()) fail(no_docs);
                         AttrSearch as;
                         as.open(cache_dir, index, r.filter.empty() ? stmt_filter : r.filter, r.by);
                         std::string ckey;
@@ -297,7 +359,7 @@ private:
                             for (const vfts::Hit &h : hits) {
                                 std::string_view t;
                                 // a hit of the live tail that the store does not have yet: its id and score, no text
-                                if (!docs->get(h.doc_id, t)) t = std::string_view();
+                                if (!docs.get(h.doc_id, t)) t = std::string_view();
                                 append_doc(frame, h.doc_id, h.score, t);
                                 ++n;
                             }
@@ -405,6 +467,7 @@ public:
         p.addVarchar(256, "token");
         p.addInt("workers");
         p.addBool("request_cache");
+        p.addVarchar(8, "docs");
         add_search_parameters(p);
     }
     TransformFunction *createTransformFunction(ServerInterface &srv) override { return vt_createFuncObject<TServe>(srv.allocator); }

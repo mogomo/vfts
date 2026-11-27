@@ -11,6 +11,11 @@
 //                           policy of the source table), comma separated doc ids: masked
 //   only gen and query set  the sentinel: the generation the view belongs to, and in query the
 //                           view's access token
+//   doc_id set, op 'S'      a document of the source table for tserve's gets (parameter
+//                           docs='input'): added to the view's rows by the statement itself
+//                           (UNION ALL SELECT ... FROM the source table), so Vertica checks the
+//                           user's SELECT and row access policies on it; neither masked nor
+//                           searched (the view's token is still required)
 //
 // The token proves that the rows come from the view: a statement that makes its own rows cannot
 // know it. Mode "open": md5(key:gen:key), a literal in the views (readable by whoever may read the
@@ -47,6 +52,11 @@ struct ViewInput {
     std::int64_t gen = 0;
     std::string token;
     bool tokens_differ = false;
+    // 'S' rows (documents for gets), in arrival order: ids, start of each text in doc_text
+    bool take_docs = false;
+    std::vector<std::int64_t> doc_ids;
+    std::vector<std::uint64_t> doc_off;
+    std::string doc_text;
 
     // Reads every row of the partition. take_queries: query rows are queries (tsearch); else they
     // are ignored (tserve gets its queries over its channel).
@@ -85,9 +95,17 @@ struct ViewInput {
                 continue;
             }
             const std::int64_t id = in.getIntRef(C_DOC_ID);
-            mask.push_back(id);
             char op = 0;
             if (!in.isNull(C_OP)) { const Vertica::VString &o = in.getStringRef(C_OP); if (o.length() == 1) op = o.data()[0]; }
+            if (op == 'S') {     // a document for gets: kept (tserve, docs='input') or ignored
+                if (take_docs) {
+                    doc_ids.push_back(id);
+                    doc_off.push_back(doc_text.size());
+                    if (!in.isNull(C_BODY)) { const Vertica::VString &b = in.getStringRef(C_BODY); doc_text.append(b.data(), b.length()); }
+                }
+                continue;
+            }
+            mask.push_back(id);
             if (op == 'H') { hidden.push_back(id); continue; }
             if (op == 'D' || !in_tail.insert(id).second) continue;
             TailDoc d{id, std::string(), vfts::LANG_NONE};

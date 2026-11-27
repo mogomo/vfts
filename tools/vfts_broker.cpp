@@ -21,7 +21,10 @@
 // --docs direct --cache-dir <dir> (serve), the broker reads _mget's documents from the store
 // itself, without a frame to tserve, while one of the user's tserve statements on the index runs
 // (the statement is the proof that Vertica accepted the user's access to the index's view), and
-// only for an index whose access mode is open.
+// only for an index whose access mode is open. With --docs input (serve), each tserve statement
+// reads the source table's documents in the user's own session when it starts (tserve
+// docs='input'): no document store needed, current as of the start of the statement, row access
+// policies applied; it costs that read at every start and the documents' memory per statement.
 //
 // Every user gets their own Vertica sessions: the credentials of the request (HTTP Basic) are the
 // ones vsql logs in with, so Vertica checks the password, the grants, the access policies and the
@@ -90,6 +93,7 @@ struct Config {
     int writers = 1;                // _doc: write sessions per user and index (group commit)
     int write_batch = 4096;         // _doc: documents per COPY at most
     bool docs_direct = false;       // serve, --docs direct: _mget read from the document store by the broker itself
+    bool docs_input = false;        // serve, --docs input: tserve keeps the source table's documents (docs='input')
     std::string cache_dir;          // --cache-dir: the node cache directory (for --docs direct)
 } cfg;
 
@@ -739,13 +743,26 @@ public:
     Channel(const std::string &index, const std::string &user, const std::string &password)
     {
         s_.reset(new Session(user, password));
+        std::string from = cfg.schema + "." + index + "_" + cfg.view;
+        if (cfg.docs_input) {
+            // the view's rows and the source table's documents ('S' rows), read in this user's session
+            std::vector<std::string> lines;
+            s_->run("SELECT source_table, id_col, text_col FROM vfts.indexes WHERE index_name = " + sql_lit(index) + ";", lines);
+            std::string src, idc, txc;
+            for (const std::string &l : lines) {
+                const std::size_t a = l.find('\t'), b = a == std::string::npos ? a : l.find('\t', a + 1);
+                if (b != std::string::npos) { src = l.substr(0, a); idc = l.substr(a + 1, b - a - 1); txc = l.substr(b + 1); }
+            }
+            if (src.empty()) throw std::runtime_error("index " + index + " not found in vfts.indexes");
+            from = "(SELECT * FROM " + from + " UNION ALL SELECT NULL, NULL, " + idc + ", " + txc + ", NULL, 'S', NULL FROM " + src + ") v";
+        }
         const std::string token = random_token();
         acceptor.expect(token);
         std::string sql = "SELECT /*+LABEL(vfts_broker_serve)*/ served FROM (SELECT vfts.tserve(* USING PARAMETERS index=" + sql_lit(index) +
                           ", endpoint=" + sql_lit(cfg.socket_path) + ", token=" + sql_lit(token) + ", workers=" + std::to_string(cfg.workers) +
-                          ", k=" + std::to_string(cfg.k);
+                          ", k=" + std::to_string(cfg.k) + (cfg.docs_input ? ", docs='input'" : "");
         for (const std::string &p : cfg.params) sql += ", " + p;
-        sql += ") OVER() FROM " + cfg.schema + "." + index + "_" + cfg.view + ") r;";
+        sql += ") OVER() FROM " + from + ") r;";
         // the statement runs until the channel closes; its output (or its error) comes at the end
         stmt_ = std::thread([this, sql] {
             std::vector<std::string> lines;
@@ -755,7 +772,7 @@ public:
             std::lock_guard<std::mutex> l(mu_);
             if (error_.empty()) error_ = err.empty() ? "the vfts.tserve statement ended" : err;
         });
-        fd_ = acceptor.wait(token, 60);
+        fd_ = acceptor.wait(token, cfg.docs_input ? 1800 : 60);     // --docs input: the statement reads every document first
         if (fd_ < 0) {
             acceptor.forget(token);
             stmt_.detach();
@@ -1191,7 +1208,11 @@ int main(int argc, char **argv)
     cfg.workers = std::max(0, std::atoi(opt(argc, argv, "--workers", "0")));
     cfg.writers = std::max(1, std::atoi(opt(argc, argv, "--writers", "1")));
     cfg.write_batch = std::max(1, std::atoi(opt(argc, argv, "--write-batch", "4096")));
-    cfg.docs_direct = std::string(opt(argc, argv, "--docs", "serve")) == "direct";
+    const std::string docs_mode = opt(argc, argv, "--docs", "store");
+    if (docs_mode != "store" && docs_mode != "direct" && docs_mode != "input" && docs_mode != "serve") { std::fprintf(stderr, "--docs store|direct|input\n"); return 2; }
+    cfg.docs_direct = docs_mode == "direct";
+    cfg.docs_input = docs_mode == "input";
+    if (cfg.docs_input && !cfg.serve) { std::fprintf(stderr, "--docs input needs --mode serve\n"); return 2; }
     cfg.cache_dir = opt(argc, argv, "--cache-dir", "");
     if (cfg.docs_direct && (!cfg.serve || cfg.cache_dir.empty() || cfg.cache_dir[0] != '/')) {
         std::fprintf(stderr, "--docs direct needs --mode serve and --cache-dir <the node cache directory>\n");

@@ -4,6 +4,7 @@
 # fetch returns tsearch's hits with their text, texts with quotes, tabs, newlines, backslashes
 # and non-ASCII survive, _doc writes rows (group commit) that the live view finds at once,
 # refresh_docs is refused for an index with an access policy, and drop_docs removes the store.
+# The same for --docs input (tserve reads the table's documents, no store needed).
 # Needs build/tools/vfts_broker (make tools), curl and python3.
 set -uo pipefail
 cd "$(dirname "$0")"; source ./lib.sh
@@ -31,9 +32,11 @@ tbl() { q "SELECT doc_id FROM vf_dc.docs WHERE doc_id IN ($1) ORDER BY doc_id" |
 hitsf() { python3 -c 'import json,sys; d=json.load(sys.stdin); [print(h["id"], "%.4f" % h["score"], len(h["body"])) for h in sorted(d["hits"], key=lambda h: (-h["score"], h["id"]))]'; }
 tsf() { q "SELECT r.doc_id || ' ' || ROUND(r.score, 4) || ' ' || OCTET_LENGTH(d.body) FROM (SELECT vfts.tsearch(* USING PARAMETERS index='vf_dc', query='$1', k=5) OVER() FROM vf_dc.vf_dc_snap) r JOIN vf_dc.docs d USING (doc_id) ORDER BY r.score DESC, r.doc_id" |
         awk '{printf "%s %.4f %s\n", $1, $2, $3}'; }
-for mode in serve sql; do
+for mode in serve sql input; do
     port=$((19900 + RANDOM % 90))
-    "$BROKER" --port "$port" --schema vf_dc --mode "$mode" --k 5 > /tmp/vf_dc_broker.$$.log 2>&1 &
+    if [ "$mode" = input ]; then opts="--mode serve --docs input"; else opts="--mode $mode"; fi
+    # shellcheck disable=SC2086
+    "$BROKER" --port "$port" --schema vf_dc $opts --k 5 > /tmp/vf_dc_broker.$$.log 2>&1 &
     bp=$!
     sleep 1
     expect "$mode: _mget" "$(post "$port" _mget '{"ids": [3, 7, 900001, 900002]}' | ids | sort -n)" "$(tbl '3, 7, 900001, 900002')"
