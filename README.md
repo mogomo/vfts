@@ -63,6 +63,7 @@ refuse to search, rather than search the masked text ([Access policies](#access-
 - Use: [Reference](#reference) ([how to call the functions](#how-to-call-the-functions), [at a glance](#every-procedure-and-function-at-a-glance))
   - [Index management](#index-management): [create_index](#create_index), [info](#info), [tinfo](#tinfo), [refresh_index](#refresh_index), [merge](#merge), [rebuild](#rebuild), [load_all](#load_all), [maintain](#maintain), [cleanup](#cleanup), [check_access](#check_access), [alter_index](#alter_index), [export_index](#export_index), [import_index](#import_index), [drop_index](#drop_index), [add_attribute](#add_attribute), [refresh_attributes](#refresh_attributes-refresh_attribute), [drop_attribute](#drop_attribute), [the views](#the-views-_live-and-_snap), [access policies](#access-policies)
   - [Search functions](#search-functions): [tsearch](#tsearch), [tcount](#tcount), [tmatch](#tmatch), [tserve and vfts_broker](#tserve-and-vfts_broker-many-clients), [tsnippet](#tsnippet), [hybrid](#hybrid), [tokenize](#tokenize), [tversion](#tversion)
+  - [Documents (0.6.0)](#documents-060): [refresh_docs](#refresh_docs), [drop_docs](#drop_docs), [_mget, fetch and _doc](#vfts_broker-_mget-fetch-and-_doc), [--docs store, direct, input](#vfts_broker---docs-store-direct-input), [vfts_cli terms](#vfts_cli-terms)
   - [Query syntax](#query-syntax), [Filter syntax](#filter-syntax)
   - [Search patterns](#search-patterns), [Semantic search](#semantic-search)
 - Understand: [What it does](#what-it-does) · [Languages](#languages) · [No rebuild after loads, updates or upgrades](#no-rebuild-after-new-loads-updates-or-upgrades) · [How it was tested](#how-it-was-tested)
@@ -664,6 +665,9 @@ A search, part by part:
 | Words and vectors in one ranking | [hybrid](#hybrid) | [Semantic search](#semantic-search) |
 | What the analyzer makes of a text | [tokenize](#tokenize) | `SELECT * FROM (SELECT vfts.tokenize('text' USING PARAMETERS lang='en') OVER()) t;` |
 | Which build is installed | [tversion](#tversion) | `SELECT * FROM (SELECT vfts.tversion() OVER()) v;` |
+| Documents by id, and searches with their documents, without a statement each | [refresh_docs](#refresh_docs), [_mget, fetch](#vfts_broker-_mget-fetch-and-_doc) | `CALL vfts.refresh_docs('docs');` |
+| Remove the document store | [drop_docs](#drop_docs) | `CALL vfts.drop_docs('docs');` |
+| New documents over HTTP, with group commit | [_doc](#vfts_broker-_mget-fetch-and-_doc) | `POST /docs/_doc {"id": 7, "body": "..."}` |
 
 The query language is in [Query syntax](#query-syntax), the filters in [Filter syntax](#filter-syntax).
 
@@ -2287,6 +2291,196 @@ SELECT version, build, icu FROM (SELECT vfts.tversion() OVER()) v;
    (1 row)
 ```
 
+### Documents (0.6.0)
+
+Reading a document by its id, and returning a search's hits with their documents, are what a
+document database does best. In SQL each is a statement over a column store, which reads and
+decompresses a block of the text column per document (5 to 18 ms). vfts 0.6.0 keeps the
+documents where its searches are: a **document store** per index in each node's cache (the texts
+in doc_id order, memory-mapped), served by `tserve` and `vfts_broker` without a statement per
+request. The benchmark against MongoDB that these were made for:
+[vertica-vs-mongodb](https://github.com/mogomo/vertica-vs-mongodb).
+
+Where the documents come from, chosen per broker (`--docs`):
+
+| `--docs` | Documents from | Current as of | Row access policies | Cost | Best for |
+|---|---|---|---|---|---|
+| `store` (default) | the document store, read by the user's `tserve` statement | the last `refresh_docs` | refused (indexes with access `open` only) | the store on disk (the text once); `refresh_docs` after changes | most uses |
+| `direct` | the document store, read by the broker itself while the user's `tserve` statement runs | the last `refresh_docs` | refused (access `open` only) | as `store` | the most reads by id per second |
+| `input` | the source table's rows, read by the user's `tserve` statement when it starts | the start of the statement (live tail included) | applied (the user's own `SELECT`) | that read at every start (Enron 8 s, MS MARCO 76 s) and the documents' memory per statement | tables with row access policies; nothing to maintain |
+
+#### refresh_docs
+
+Copies the text of every document of the index's source table into the index's document store on
+each node of the session's subcluster (`<cache_dir>/<index>/docs_store.vfd`). A snapshot: rows
+changed later are not in it until the next `refresh_docs` (a hit of the live tail comes without
+its text; a read by id of a newer row does not find it). Run it after loads, as
+`refresh_attributes`.
+
+**Syntax**
+
+    CALL vfts.refresh_docs ( 'index' )
+
+**Arguments**
+
+| Argument | Meaning |
+|---|---|
+| index | the index name |
+
+**Returns**
+
+0. A `NOTICE` says how long it took.
+
+**Privileges**
+
+As [create_index](#create_index). The function it runs on the nodes, `vfts.tdocs`, is not granted
+to users.
+
+**Restrictions**
+
+A database of one node in this version (on a cluster every node would need every document: use
+`--docs input` there). An index with access policies is refused (use `--docs input`).
+
+**Examples**
+
+```sql
+CALL vfts.refresh_docs('notes');
+   NOTICE 2005:  vfts: document store of index notes written in 0.1 s
+    refresh_docs 
+   --------------
+               0
+   (1 row)
+```
+
+Measured: Enron 4.1 s (925 MB), PubMed 8.5 s (958 MB), MS MARCO 57.3 s (2,980 MB), Hebrew
+Wikipedia 10.3 s (1,925 MB), Arabic Wikipedia 7.6 s (1,471 MB).
+
+#### drop_docs
+
+Removes the document store of an index from the nodes of the session's subcluster.
+[drop_index](#drop_index) removes it too; the index and its table are not touched.
+
+**Syntax**
+
+    CALL vfts.drop_docs ( 'index' )
+
+**Privileges**
+
+As [refresh_docs](#refresh_docs).
+
+**Examples**
+
+```sql
+CALL vfts.drop_docs('notes');
+   NOTICE 2005:  vfts: document store of index notes removed on 1 nodes
+    drop_docs 
+   -----------
+            0
+   (1 row)
+```
+
+#### vfts_broker: _mget, fetch and _doc
+
+**Syntax**
+
+    POST /<index>/_mget    {"ids": [<doc_id>, ...]}
+                           -> {"docs": [{"id": <doc_id>, "body": "<text>"}, ...]}          (ids not found are left out)
+    POST /<index>/_search  {"query": "...", "fetch": true [, "k": n] [, "filter": "..."]}
+                           -> {"hits": [{"id": <doc_id>, "score": <s>, "body": "<text>"}, ...]}
+    POST /<index>/_doc     {"id": <doc_id>, "body": "<text>"}
+                           -> {"result": "created", "id": <doc_id>, "took": <ms of its COPY>, "batch": <documents in it>}
+
+- `--mode serve`: `_mget` and `fetch` are answered from the documents of `--docs`
+  ([below](#vfts_broker---docs-store-direct-input)), through the user's `tserve` statement
+  (request kinds 3 and 4) or by the broker itself (`--docs direct`).
+- `--mode sql`: by SQL, a statement per batch: `SELECT ... WHERE doc_id IN (...)` for the waiting
+  gets, `tsearch` joined to the table (`SYNTACTIC_JOIN`, the hits as the inner side) for
+  searches with their documents.
+- `_doc` adds a row to the index's source table. The broker's write sessions (`--writers`, default
+  1) each take every document that waits (up to `--write-batch`, default 4096) into one
+  `COPY ... FROM STDIN`, which commits; each request is answered after its COPY committed (group
+  commit). The row is found at once through the live view and is in the index after the next
+  [refresh_index](#refresh_index). Vertica checks the user's `INSERT` privilege; a rejected row
+  fails its COPY.
+- Every request runs as the user of its HTTP Basic credentials, in that user's own sessions.
+
+**Examples**
+
+```
+build/tools/vfts_broker --port 9398 --schema ex --mode serve --docs store &
+curl -s -XPOST localhost:9398/notes/_mget -d '{"ids": [1, 4, 99]}'
+   {"docs": [{"id": 1, "body": "The supplier shall indemnify the buyer under this contract."}, {"id": 4, "body": "Holmes' notes on the Baskerville case."}]}
+curl -s -XPOST localhost:9398/notes/_search -d '{"query": "indemn*", "fetch": true, "k": 2}'
+   {"hits": [{"id": 1, "score": 1, "body": "The supplier shall indemnify the buyer under this contract."}, {"id": 2, "score": 1, "body": "Contract renewal: indemnity terms unchanged, payment within 30 days."}]}
+```
+
+```
+build/tools/vfts_broker --port 9397 --schema ex --mode sql --view live &
+curl -s -XPOST localhost:9397/notes/_doc -d '{"id": 7, "body": "Signed contract: the indemnity clause is final."}'
+   {"result": "created", "id": 7, "took": 8.862, "batch": 1}
+curl -s -XPOST localhost:9397/notes/_search -d '{"query": "\"indemnity clause\""}'
+   {"took": 7.138, "batch": 1, "hits": [{"id": 7, "score": 1.16413652896881}]}
+```
+
+#### vfts_broker: --docs store, direct, input
+
+**Syntax**
+
+    build/tools/vfts_broker --port port --schema schema --mode serve
+                            [--docs store | direct | input] [--cache-dir <the node cache directory>]
+                            [--writers n] [--write-batch n] ...
+
+**Parameters**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--docs store` | yes | the `tserve` statement reads the document store ([refresh_docs](#refresh_docs)) |
+| `--docs direct` | | the broker reads the document store itself, in the HTTP connection's thread, for a user while one of that user's `tserve` statements on the index runs (the statement is the proof that Vertica accepted the user's login and `SELECT` on the index's view), only for an index whose access mode is open; checked again every 200 ms. Needs `--cache-dir` |
+| `--docs input` | | each `tserve` statement reads the source table's documents when it starts (its input is the snap view `UNION ALL` the table's rows as rows of kind `'S'`, `tserve` parameter `docs='input'`); no store, row access policies applied |
+| `--cache-dir` | | the node cache directory (`<catalog>/vfts`), for `--docs direct` |
+| `--writers` | 1 | `_doc`: write sessions per user and index |
+| `--write-batch` | 4096 | `_doc`: documents per COPY at most |
+
+`tserve` itself has the new parameter `docs` (`'store'` or `'input'`) and request kinds 3 (get)
+and 4 (search and fetch), whose frames are described in `src/udx/tserve.cpp`; the broker writes
+them. Answers of kinds 3 and 4 are never kept in the statement's answer cache (only counts are).
+
+**Examples**
+
+```
+build/tools/vfts_broker --port 9398 --schema ex --mode serve --docs direct --cache-dir <catalog>/vfts &
+curl -s -XPOST localhost:9398/notes/_mget -d '{"ids": [1, 4, 99]}'
+   {"docs": [{"id": 1, "body": "The supplier shall indemnify the buyer under this contract."}, {"id": 4, "body": "Holmes' notes on the Baskerville case."}]}
+
+build/tools/vfts_broker --port 9398 --schema ex --mode serve --docs input &
+curl -s -XPOST localhost:9398/notes/_mget -d '{"ids": [1, 4, 99]}'
+   {"docs": [{"id": 1, "body": "The supplier shall indemnify the buyer under this contract."}, {"id": 4, "body": "Holmes' notes on the Baskerville case."}]}
+```
+
+Reads by id per second on the benchmark machine (32 clients): `--docs direct` 756,413 to
+1,256,301, through `tserve` (`store` or `input`) 102,569 to 265,580, one SQL statement each 509
+to 1,783; MongoDB's `find` by `_id` 243,648 to 278,833 (vertica-vs-mongodb).
+
+#### vfts_cli terms
+
+The terms of an index's dictionary that a prefix, wildcard or fuzzy word matches, or the terms of
+a word's stem group, one per line (fewest edits first, then most documents): what a search
+expands the word to. For debugging, and to give another engine the same words where it has no
+form for a pattern.
+
+**Syntax**
+
+    build/tools/vfts_cli terms <cache_dir> <index> prefix | wildcard | fuzzy | stem <word> [--edits N]
+
+**Examples**
+
+```
+build/tools/vfts_cli terms <catalog>/vfts enron stem committee
+   committee
+   committees
+   committee's
+```
+
 ### Query syntax
 
 | Syntax | Meaning | Example |
@@ -3196,6 +3390,25 @@ SQL (UNION ALL, `vfts.hybrid` with weights).
 
 What changed in each version, and what to do after the upgrade (newest first). Upgrade:
 `git pull && ./install.sh` ([Upgrade vfts](#upgrade-vfts)).
+
+**0.6.0.** Documents next to the index ([Documents](#documents-060)), made for a benchmark against
+MongoDB on its home ground ([vertica-vs-mongodb](https://github.com/mogomo/vertica-vs-mongodb)):
+
+- **Document store**: `CALL vfts.refresh_docs(index)` copies every document's text into each
+  node's cache, memory-mapped; `CALL vfts.drop_docs(index)` removes it (so does `drop_index`).
+- **Served documents**: `tserve` answers reads by id (request kind 3) and searches with their
+  documents (kind 4); new parameter `docs` (`'store'` or `'input'`: the source table's rows read
+  when the statement starts, row access policies applied).
+- **vfts_broker**: `POST /<index>/_mget`, `"fetch": true` on `_search`, and `POST /<index>/_doc`
+  (new rows with group commit); options `--docs store | direct | input`, `--cache-dir`,
+  `--writers`, `--write-batch`. With `--docs direct` the broker reads the store itself while the
+  user's `tserve` statement runs: 0.75 to 1.26 million reads by id per second on the benchmark
+  machine.
+- **vfts_cli terms**: the terms a prefix, wildcard, fuzzy word or stem group expands to.
+
+After the upgrade: nothing for existing indexes. For the new reads, `CALL vfts.refresh_docs(index)`
+once per index (and after loads), or start the broker with `--docs input`.
+
 
 **0.5.0.** A unique doc_id is all a source table needs, and every way a table changes is seen
 ([Prepare a table](#prepare-a-table)):
