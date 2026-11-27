@@ -413,11 +413,13 @@ class SqlLane : public Lane {
                 for (char &c : q) if (c == '\n' || c == '\t' || c == '\r') c = ' ';
                 qs += std::to_string(i) + "\t" + q + "\n";
             }
-            sql = "SELECT /*+LABEL(vfts_broker)*/ r.qid, r.doc_id, r.score, " + esc_col("d." + txc_) + " FROM (SELECT vfts.tsearch(* USING PARAMETERS index=" +
-                  lit(index_) + ", queries=" + lit(qs) + ", k=" + std::to_string(b0.k ? b0.k : cfg.k);
+            // the hits are the inner side of the join (SYNTACTIC_JOIN: the right one), so that
+            // Vertica does not build its hash table from the source table (README: tmatch)
+            sql = "SELECT /*+LABEL(vfts_broker), SYNTACTIC_JOIN*/ r.qid, r.doc_id, r.score, " + esc_col("d." + txc_) + " FROM " + src_ +
+                  " d JOIN (SELECT vfts.tsearch(* USING PARAMETERS index=" + lit(index_) + ", queries=" + lit(qs) + ", k=" + std::to_string(b0.k ? b0.k : cfg.k);
             if (!b0.filter.empty()) sql += ", filter=" + lit(b0.filter);
             for (const std::string &p : cfg.params) if (p.rfind("k=", 0) != 0) sql += ", " + p;
-            sql += ") OVER() FROM " + cfg.schema + "." + index_ + "_" + cfg.view + ") r JOIN " + src_ + " d ON d." + idc_ + " = r.doc_id ORDER BY r.qid, r.rank;";
+            sql += ") OVER() FROM " + cfg.schema + "." + index_ + "_" + cfg.view + ") r ON d." + idc_ + " = r.doc_id ORDER BY r.qid, r.rank;";
         }
         const bool ok = s.run(sql, lines);
         std::string err;
