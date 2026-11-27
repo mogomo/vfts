@@ -275,7 +275,7 @@ private:
                         AttrSearch as;
                         as.open(cache_dir, index, r.filter.empty() ? stmt_filter : r.filter, r.by);
                         std::string ckey;
-                        if (request_cache && r.op != 0) {
+                        if (request_cache && (r.op == 1 || r.op == 2)) {     // counts only: never hits, never documents
                             ckey = j.query + '\x1d' + as.key();
                             std::string body;
                             if (answers.get(ckey, n, body)) {
