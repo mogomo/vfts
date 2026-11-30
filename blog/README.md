@@ -42,10 +42,11 @@ load generator for all three, and one script runs it all again.
 10. [Many searches at once](#many-searches-at-once)
 11. [Who may search what](#who-may-search-what)
 12. [Where Elasticsearch and OpenSearch win](#where-elasticsearch-and-opensearch-win)
-13. [Install it in your Vertica](#install-it-in-your-vertica)
-14. [What is in the repository](#what-is-in-the-repository)
-15. [Run it yourself](#run-it-yourself)
-16. [Conclusion](#conclusion)
+13. [Since then: less memory (0.7.0), and writes from a journal (0.8.0)](#since-then-less-memory-070-and-writes-from-a-journal-080)
+14. [Install it in your Vertica](#install-it-in-your-vertica)
+15. [What is in the repository](#what-is-in-the-repository)
+16. [Run it yourself](#run-it-yourself)
+17. [Conclusion](#conclusion)
 
 ## Full-text search, and why it is hard
 
@@ -409,6 +410,11 @@ a different order each time, CPU governor `performance`; the median round is rep
 same client with one connection. The first run (latency through vsql, on both of vfts's views:
 **live**, every committed row, and **snap**, rows up to the last refresh) is in the repository.
 
+**Minimum numbers for Vertica.** Everything here ran on one machine, with Vertica 26.3 on one node.
+More capacity comes for sure from more nodes, including Vertica's new compute-only nodes, and from
+more memory: each node serves its own share of the searches. Vertica 26.4 (not GA yet) adds
+performance improvements that these numbers do not include.
+
 ## Results
 
 ![Throughput, 32 clients](charts/throughput.svg)
@@ -610,6 +616,33 @@ Honestly, and with the reasons:
   Levenshtein automaton are faster for these.
 - **Building large collections**: OpenSearch builds fastest everywhere, Elasticsearch beats vfts
   on MS MARCO, because vfts's merge into one segment uses one thread.
+
+## Since then: less memory (0.7.0), and writes from a journal (0.8.0)
+
+The numbers above are those of the version they were measured with, and stay as published. Two
+versions since then came out of a second benchmark, against MongoDB on its own ground
+([vertica-vs-mongodb](https://github.com/mogomo/vertica-vs-mongodb)).
+
+**vfts 0.7.0: a node needs in memory only the part of the index its searches touch.** It reads the
+pages a search uses, in large reads, instead of counting on the whole index being in memory. With
+a quarter of the MS MARCO node cache in memory (697 of 2,787 MB), vfts 0.7.0 answers 3,518
+searches per second at 32 clients, where 0.6.0 answered 830; with a tenth of Enron's (60 of
+599 MB), 7,257 where 0.6.0 answered 10. Nothing to set. 0.7.0 also splits an index across the
+nodes of a subcluster (`vfts_broker --split`, the parameter `split_nodes`): each node searches its
+own share of the segments, with the same answers and scores as the whole index.
+
+**vfts 0.8.0: writes at the rate of a document database.** `vfts_broker` has a new endpoint,
+`POST /<index>/_bulk`, for many documents in one request (one COPY), and a new option,
+`--journal <dir>`: a write is acknowledged once it is in the broker's journal on disk, the way a
+database with a write-ahead log acknowledges it, and copied into the table in large batches
+behind it.
+
+On Enron with 32 clients, single documents went into the table at 18,904 per second through the
+journal, where 0.6.0 and 0.7.0 answered 1,263 (each after its own commit), and a single write is answered in
+0.57 ms instead of 12.3; batches of 1,000 through `_bulk` reached 39,801 documents per second
+(MS MARCO 87,960). MongoDB, on the same machine the same day: 7,243, 1.52 ms and 11,045.
+
+Both are in the [README](../README.md#changes) with their syntax and complete examples.
 
 ## Install it in your Vertica
 

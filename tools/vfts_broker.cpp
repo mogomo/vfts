@@ -18,6 +18,10 @@
 // Request:  POST /<index>/_doc     {"id": <doc_id>, "body": "<text>"}  -> {"result": "created", ...}
 //           a new row of the index's source table, acknowledged after its COPY committed
 //           (group commit: [--writers 1] sessions, [--write-batch 4096] documents per COPY)
+// Request:  POST /<index>/_bulk    {"docs": [{"id": <doc_id>, "body": "<text>"}, ...]}
+//           -> {"result": "created", "count": <n>, ...}: many new rows, one COPY (0.8.0)
+//           [--journal <dir>] (0.8.0): _doc and _bulk acknowledged once in the broker's journal on
+//           disk (fsync), copied into the table behind it ("journaled": true in the answer)
 // Documents in --mode serve come from the index's document store (vfts.refresh_docs; tserve
 // requests 3 and 4), in --mode sql from the source table (a statement per batch). With
 // --docs direct --cache-dir <dir> (serve), the broker reads _mget's documents from the store
@@ -46,6 +50,7 @@
 //
 // The sessions are vsql processes (stdin / stdout pipes), so the broker needs no client library.
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -60,6 +65,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <stdexcept>
 #include <chrono>
 #include <condition_variable>
@@ -96,6 +102,8 @@ struct Config {
     int workers = 0;                // serve: search threads per statement (0: one per core)
     int writers = 1;                // _doc: write sessions per user and index (group commit)
     int write_batch = 4096;         // _doc: documents per COPY at most
+    std::string journal;            // --journal <dir>: _doc and _bulk acknowledged after the fsync of the broker's journal
+    std::size_t journal_rotate = 64u << 20;     // a new journal file after this many bytes
     bool docs_direct = false;       // serve, --docs direct: _mget read from the document store by the broker itself
     bool docs_input = false;        // serve, --docs input: tserve keeps the source table's documents (docs='input')
     std::string cache_dir;          // --cache-dir: the node cache directory (for --docs direct)
@@ -172,20 +180,14 @@ void put_utf8(std::string &o, unsigned cp)
     else { o += static_cast<char>(0xF0 | (cp >> 18)); o += static_cast<char>(0x80 | ((cp >> 12) & 0x3F)); o += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); o += static_cast<char>(0x80 | (cp & 0x3F)); }
 }
 
-// The string value of "key" in a flat JSON object (enough for the request bodies above).
-bool json_string(const std::string &j, const std::string &key, std::string &out)
+// The JSON string that starts at j[p] (a quote), unescaped into out; p ends after the closing quote.
+bool json_string_at(const std::string &j, std::size_t &p, std::string &out)
 {
-    const std::string pat = "\"" + key + "\"";
-    std::size_t p = j.find(pat);
-    if (p == std::string::npos) return false;
-    p = j.find(':', p + pat.size());
-    if (p == std::string::npos) return false;
-    p = j.find('"', p);
-    if (p == std::string::npos) return false;
+    if (p >= j.size() || j[p] != '"') return false;
     out.clear();
     for (std::size_t i = p + 1; i < j.size(); ++i) {
         const char c = j[i];
-        if (c == '"') return true;
+        if (c == '"') { p = i + 1; return true; }
         if (c != '\\') { out += c; continue; }
         if (++i >= j.size()) return false;
         switch (j[i]) {
@@ -210,6 +212,81 @@ bool json_string(const std::string &j, const std::string &key, std::string &out)
         }
     }
     return false;
+}
+
+// The string value of "key" in a flat JSON object (enough for the request bodies above).
+bool json_string(const std::string &j, const std::string &key, std::string &out)
+{
+    const std::string pat = "\"" + key + "\"";
+    std::size_t p = j.find(pat);
+    if (p == std::string::npos) return false;
+    p = j.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    p = j.find('"', p);
+    if (p == std::string::npos) return false;
+    return json_string_at(j, p, out);
+}
+
+// A new document of _doc and _bulk.
+struct Doc {
+    long long id = 0;
+    std::string body;
+};
+
+// The documents of {"docs": [{"id": <doc_id>, "body": "<text>"}, ...]} (_bulk); other keys of a
+// document are skipped when their values are strings, numbers, true, false or null. False with the
+// reason when the body is not of that form.
+bool json_docs(const std::string &j, std::vector<Doc> &out, std::string &why)
+{
+    const auto ws = [&](std::size_t &p) { while (p < j.size() && std::isspace(static_cast<unsigned char>(j[p]))) ++p; };
+    std::size_t p = j.find("\"docs\"");
+    if (p == std::string::npos) { why = "no \"docs\""; return false; }
+    p += 6;
+    ws(p);
+    if (p >= j.size() || j[p] != ':') { why = "\"docs\" without a value"; return false; }
+    ++p;
+    ws(p);
+    if (p >= j.size() || j[p] != '[') { why = "\"docs\" is not an array"; return false; }
+    ++p;
+    for (;;) {
+        ws(p);
+        if (p < j.size() && j[p] == ']') break;
+        if (p >= j.size() || j[p] != '{') { why = "document " + std::to_string(out.size() + 1) + ": not an object"; return false; }
+        ++p;
+        Doc d;
+        bool has_id = false, has_body = false;
+        for (;;) {
+            ws(p);
+            if (p < j.size() && j[p] == '}') { ++p; break; }
+            std::string key, sval;
+            if (!json_string_at(j, p, key)) { why = "document " + std::to_string(out.size() + 1) + ": bad key"; return false; }
+            ws(p);
+            if (p >= j.size() || j[p] != ':') { why = "document " + std::to_string(out.size() + 1) + ": no value for " + key; return false; }
+            ++p;
+            ws(p);
+            if (p < j.size() && j[p] == '"') {
+                if (!json_string_at(j, p, sval)) { why = "document " + std::to_string(out.size() + 1) + ": bad string"; return false; }
+                if (key == "body") { d.body = std::move(sval); has_body = true; }
+            } else {
+                const std::size_t v = p;
+                while (p < j.size() && j[p] != ',' && j[p] != '}' && !std::isspace(static_cast<unsigned char>(j[p]))) ++p;
+                if (key == "id") {
+                    const std::string num = j.substr(v, p - v);
+                    char *e = nullptr;
+                    d.id = std::strtoll(num.c_str(), &e, 10);
+                    has_id = !num.empty() && *e == '\0';
+                } else if (p == v || j[v] == '{' || j[v] == '[') { why = "document " + std::to_string(out.size() + 1) + ": " + key + " is not a plain value"; return false; }
+            }
+            ws(p);
+            if (p < j.size() && j[p] == ',') ++p;
+        }
+        if (!has_id || !has_body) { why = "document " + std::to_string(out.size() + 1) + ": needs \"id\" (an integer) and \"body\" (a string)"; return false; }
+        out.push_back(std::move(d));
+        ws(p);
+        if (p < j.size() && j[p] == ',') ++p;
+    }
+    if (out.empty()) { why = "\"docs\" is empty"; return false; }
+    return true;
 }
 
 std::string base64_decode(const std::string &in)
@@ -1051,33 +1128,252 @@ public:
     }
 };
 
-// POST /<index>/_doc: new documents, written into the index's source table with group commit.
-// Each of the user's write sessions (--writers) takes every document that waits (up to
-// --write-batch) into one COPY, which commits; while it runs, the next documents wait for the next
-// COPY. A document is acknowledged after its COPY committed: from then on it is searchable through
-// the index's live view (and in the index after the next refresh). Vertica checks the user's
-// INSERT privilege on the table; rejected rows fail the whole COPY (ABORT ON ERROR).
-struct Write {
-    long long id = 0;
-    std::string body;
-    std::shared_ptr<Pending> done;
+// POST /<index>/_doc and /<index>/_bulk: new documents, written into the index's source table with
+// group commit. Each of the user's write sessions (--writers) takes every request that waits (up to
+// --write-batch documents; a larger _bulk request alone) into one COPY, which commits; while it runs,
+// the next requests wait for the next COPY. Vertica checks the user's INSERT privilege on the table;
+// rejected rows fail the whole COPY (ABORT ON ERROR).
+//
+// Without --journal a request is acknowledged after its COPY committed: from then on it is
+// searchable through the index's live view (and in the index after the next refresh).
+//
+// With --journal <dir> a request is acknowledged after it is in the broker's journal on disk
+// (written and fdatasync'ed; all requests that wait share one fsync), the way a journaled write is
+// acknowledged by a database that keeps a write-ahead log. The write sessions copy the journaled
+// documents into the table behind it, in batches as large as what waits; a document is searchable
+// once its COPY committed. The journal is one file per user and index at a time
+// (<dir>/<index>.<user in hex>.<sequence>.journal); a file is removed when all its documents are
+// committed. When the broker starts, it copies what is left in the journal files into the tables
+// (with the environment's VSQL_USER), leaving out the doc_ids that are already there (doc_ids are
+// unique: README, Prepare a table), and removes the files. Before it acknowledges anything for a
+// user, the broker checks that user's INSERT privilege on the table and the text column's length,
+// so that a journaled document can be committed later; a row the table still refuses goes to
+// <dir>/<index>.<user in hex>.rejected (the doc_id and Vertica's message), and is reported on stderr.
+struct WriteItem {
+    std::vector<Doc> docs;
+    std::shared_ptr<Pending> done;  // answered after the commit; with --journal after the fsync (then null here)
+    long long jfile = -1;           // --journal: the journal file that holds the request
+    bool bulk = false;
+    bool retry = false;             // --journal: its COPY may have committed (the session ended): doc_ids in the table are left out
+    std::size_t bytes = 0;
 };
+
+std::string hex(const std::string &s)
+{
+    static const char *d = "0123456789abcdef";
+    std::string o;
+    for (unsigned char c : s) { o += d[c >> 4]; o += d[c & 15]; }
+    return o.empty() ? "_" : o;
+}
+
+void copy_field(std::string &o, const std::string &s)
+{
+    // COPY's default delimiter | and escape \: a backslash before |, \ and line breaks
+    for (char c : s) {
+        if (c == '|' || c == '\\' || c == '\n' || c == '\r') o += '\\';
+        o += c;
+    }
+}
+
+std::string copy_sql(const std::string &src, const std::string &idc, const std::string &txc, const std::vector<const Doc *> &docs)
+{
+    std::string sql = "COPY " + src + " (" + idc + ", " + txc + ") FROM STDIN DELIMITER '|' ABORT ON ERROR;\n";
+    for (const Doc *d : docs) {
+        sql += std::to_string(d->id) + "|";
+        copy_field(sql, d->body);
+        sql += "\n";
+    }
+    return sql + "\\.";
+}
+
+std::string first_error(const std::vector<std::string> &lines)
+{
+    for (const std::string &l : lines) if (l.find("ERROR") != std::string::npos) return l;
+    return "";
+}
+
+// journal records: u32 body length, i64 doc_id, u32 checksum (FNV-1a of the doc_id's 8 bytes and the
+// body), the body. A record cut short or with a wrong checksum ends the file (it was never acknowledged).
+std::uint32_t fnv(const char *p, std::size_t n, std::uint32_t h = 2166136261u)
+{
+    for (std::size_t i = 0; i < n; ++i) { h ^= static_cast<unsigned char>(p[i]); h *= 16777619u; }
+    return h;
+}
+
+void journal_put(std::string &o, const Doc &d)
+{
+    const std::uint32_t n = static_cast<std::uint32_t>(d.body.size());
+    const std::int64_t id = d.id;
+    const std::uint32_t sum = fnv(d.body.data(), d.body.size(), fnv(reinterpret_cast<const char *>(&id), 8));
+    o.append(reinterpret_cast<const char *>(&n), 4);
+    o.append(reinterpret_cast<const char *>(&id), 8);
+    o.append(reinterpret_cast<const char *>(&sum), 4);
+    o.append(d.body);
+}
+
+std::vector<Doc> journal_read(const std::string &path)
+{
+    std::vector<Doc> out;
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) return out;
+    for (;;) {
+        std::uint32_t n, sum;
+        std::int64_t id;
+        if (std::fread(&n, 4, 1, f) != 1 || std::fread(&id, 8, 1, f) != 1 || std::fread(&sum, 4, 1, f) != 1) break;
+        Doc d;
+        d.id = id;
+        d.body.resize(n);
+        if (n && std::fread(&d.body[0], 1, n, f) != n) break;
+        if (fnv(d.body.data(), n, fnv(reinterpret_cast<const char *>(&id), 8)) != sum) break;
+        out.push_back(std::move(d));
+    }
+    std::fclose(f);
+    return out;
+}
+
+bool write_all(int fd, const std::string &s)
+{
+    std::size_t off = 0;
+    while (off < s.size()) {
+        const ssize_t w = ::write(fd, s.data() + off, s.size() - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        off += static_cast<std::size_t>(w);
+    }
+    return true;
+}
+
+// The source table of an index and its doc_id and text columns, from vfts.indexes.
+bool index_source(Session &s, const std::string &index, std::string &src, std::string &idc, std::string &txc)
+{
+    std::vector<std::string> lines;
+    if (!s.run("SELECT source_table, id_col, text_col FROM vfts.indexes WHERE index_name = " + sql_lit(index) + ";", lines)) return false;
+    for (const std::string &l : lines) {
+        const std::size_t a = l.find('\t'), b = a == std::string::npos ? a : l.find('\t', a + 1);
+        if (b == std::string::npos) continue;
+        src = l.substr(0, a); idc = l.substr(a + 1, b - a - 1); txc = l.substr(b + 1);
+        return true;
+    }
+    return false;
+}
+
+// Leaves out the documents whose doc_id is already in the table (a COPY again after a session ended,
+// and the journal at the start). False when the session failed.
+bool drop_present(Session &s, const std::string &src, const std::string &idc, std::vector<const Doc *> &docs, std::string &err)
+{
+    std::set<long long> there;
+    std::vector<std::string> lines;
+    for (std::size_t a = 0; a < docs.size(); a += 1000) {
+        std::string in;
+        for (std::size_t i = a; i < std::min(docs.size(), a + 1000); ++i) in += (in.empty() ? "" : ",") + std::to_string(docs[i]->id);
+        if (!s.run("SELECT " + idc + " FROM " + src + " WHERE " + idc + " IN (" + in + ");", lines)) { err = "the session ended"; return false; }
+        err = first_error(lines);
+        if (!err.empty()) return false;
+        for (const std::string &l : lines) there.insert(std::atoll(l.c_str()));
+    }
+    docs.erase(std::remove_if(docs.begin(), docs.end(), [&](const Doc *d) { return there.count(d->id) > 0; }), docs.end());
+    return true;
+}
 
 class WriteLane {
     std::string index_, user_, password_;
     std::mutex mu_;
-    std::condition_variable cv_;
-    std::deque<Write> queue_;
+    std::condition_variable cv_, room_;
+    std::deque<WriteItem> queue_;
     std::vector<std::thread> threads_;
     std::atomic<int> ready_{0};
     std::string error_, src_, idc_, txc_;
+    long long max_len_ = 0;                 // the text column's length (0: not known)
+    std::size_t queued_bytes_ = 0;          // waiting for their COPY: a writer waits above the limit
+    static constexpr std::size_t kMaxQueued = 256u << 20;
+    // --journal
+    std::deque<WriteItem> jin_;             // waiting for the journal's fsync
+    std::condition_variable jcv_;
+    int jfd_ = -1;
+    long long jseq_ = 0;
+    std::size_t jsize_ = 0;
+    std::map<long long, long> jpending_;    // journal file -> its requests not yet committed
+    bool jwriting_ = false;                 // the flusher is writing to the current file
 
-    static void copy_field(std::string &o, const std::string &s)
+    std::string jpath(long long seq) const { return cfg.journal + "/" + index_ + "." + hex(user_) + "." + std::to_string(seq) + ".journal"; }
+
+    void reject(const Doc &d, const std::string &err)
     {
-        // COPY's default delimiter | and escape \: a backslash before |, \ and line breaks
-        for (char c : s) {
-            if (c == '|' || c == '\\' || c == '\n' || c == '\r') o += '\\';
-            o += c;
+        const std::string line = "{\"id\": " + std::to_string(d.id) + ", \"error\": \"" + json_escape(err) + "\"}\n";
+        std::fprintf(stderr, "journal: %s: doc_id %lld refused: %s\n", index_.c_str(), d.id, err.c_str());
+        const int fd = ::open((cfg.journal + "/" + index_ + "." + hex(user_) + ".rejected").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (fd >= 0) { write_all(fd, line); ::fsync(fd); ::close(fd); }
+    }
+
+    // the journal's committed requests: a file that is no longer written and has none left is removed;
+    // the current file is emptied when all it holds is committed and nothing is being written to it (so
+    // that a restart never copies again what was committed, and perhaps deleted since)
+    void committed(const std::vector<WriteItem> &batch)
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        for (const WriteItem &w : batch) {
+            queued_bytes_ -= w.bytes;
+            auto it = jpending_.find(w.jfile);
+            if (it != jpending_.end() && --it->second == 0 && it->first != jseq_) { ::unlink(jpath(it->first).c_str()); jpending_.erase(it); }
+        }
+        const auto cur = jpending_.find(jseq_);
+        if (!jwriting_ && jsize_ > 0 && (cur == jpending_.end() || cur->second == 0) && jfd_ >= 0 && ::ftruncate(jfd_, 0) == 0) jsize_ = 0;
+        room_.notify_all();
+    }
+
+    void flush_journal()
+    {
+        for (;;) {
+            std::deque<WriteItem> items;
+            long long seq;
+            int fd;
+            {
+                std::unique_lock<std::mutex> l(mu_);
+                jcv_.wait(l, [&] { return !jin_.empty(); });
+                items.swap(jin_);
+                if (jsize_ >= cfg.journal_rotate) {     // the next file; the old one goes when its last request is committed
+                    const int nfd = ::open(jpath(jseq_ + 1).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
+                    if (nfd >= 0) {
+                        ::close(jfd_);
+                        const auto it = jpending_.find(jseq_);
+                        if (it == jpending_.end() || it->second == 0) { ::unlink(jpath(jseq_).c_str()); if (it != jpending_.end()) jpending_.erase(it); }
+                        jfd_ = nfd; ++jseq_; jsize_ = 0;
+                    }
+                }
+                seq = jseq_; fd = jfd_;
+                jwriting_ = true;
+            }
+            std::string buf;
+            std::size_t n = 0;
+            for (const WriteItem &w : items) for (const Doc &d : w.docs) { journal_put(buf, d); ++n; }
+            const auto t0 = Clock::now();
+            const bool ok = fd >= 0 && write_all(fd, buf) && ::fdatasync(fd) == 0;
+            const int jerr = errno;
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            char took[64];
+            std::snprintf(took, sizeof took, "%.3f", ms);
+            std::vector<std::pair<std::shared_ptr<Pending>, std::string>> answers;
+            {
+                std::lock_guard<std::mutex> l(mu_);
+                for (WriteItem &w : items) {
+                    std::shared_ptr<Pending> p = std::move(w.done);
+                    if (!ok) { queued_bytes_ -= w.bytes; answers.emplace_back(p, ""); continue; }
+                    std::string a = w.bulk ? "{\"result\": \"created\", \"count\": " + std::to_string(w.docs.size())
+                                           : "{\"result\": \"created\", \"id\": " + std::to_string(w.docs[0].id);
+                    answers.emplace_back(p, a + ", \"journaled\": true, \"took\": " + took + ", \"batch\": " + std::to_string(n) + "}");
+                    w.jfile = seq;
+                    ++jpending_[seq];
+                    queue_.push_back(std::move(w));
+                }
+                if (ok) jsize_ += buf.size();
+                jwriting_ = false;
+                room_.notify_all();
+            }
+            cv_.notify_all();
+            for (auto &a : answers) {
+                if (ok) a.first->finish(200, a.second);
+                else a.first->finish(500, "{\"error\": \"journal write failed: " + json_escape(std::strerror(jerr)) + "\"}");
+            }
         }
     }
 
@@ -1086,16 +1382,26 @@ class WriteLane {
         std::unique_ptr<Session> s;
         try {
             s.reset(new Session(user_, password_));
-            std::vector<std::string> lines;
-            if (s->run("SELECT source_table, id_col, text_col FROM vfts.indexes WHERE index_name = " + sql_lit(index_) + ";", lines))
-                for (const std::string &l : lines) {
-                    const std::size_t a = l.find('\t'), b = a == std::string::npos ? a : l.find('\t', a + 1);
-                    if (b == std::string::npos) continue;
-                    std::lock_guard<std::mutex> g(mu_);
-                    src_ = l.substr(0, a); idc_ = l.substr(a + 1, b - a - 1); txc_ = l.substr(b + 1);
-                }
+            std::string src, idc, txc;
+            const bool found = index_source(*s, index_, src, idc, txc);
+            std::string err;
+            long long max_len = 0;
+            if (found && !cfg.journal.empty() && no == 0) {
+                // a journaled document is acknowledged before its COPY: what Vertica would refuse for
+                // every row is refused here, before anything is acknowledged
+                std::vector<std::string> lines;
+                const std::size_t dot = src.find('.');
+                const std::string sch = dot == std::string::npos ? "public" : src.substr(0, dot), tab = dot == std::string::npos ? src : src.substr(dot + 1);
+                if (!s->run("SELECT HAS_TABLE_PRIVILEGE(" + sql_lit(src) + ", 'INSERT');", lines) || lines.empty() || lines[0] != "t")
+                    err = "user " + (user_.empty() ? std::string("(VSQL_USER)") : user_) + " has no INSERT privilege on " + src;
+                else if (s->run("SELECT character_maximum_length FROM v_catalog.columns WHERE LOWER(table_schema) = LOWER(" + sql_lit(sch) +
+                                ") AND LOWER(table_name) = LOWER(" + sql_lit(tab) + ") AND LOWER(column_name) = LOWER(" + sql_lit(txc) + ");", lines) && !lines.empty())
+                    max_len = std::atoll(lines[0].c_str());
+            }
             std::lock_guard<std::mutex> g(mu_);
-            if (src_.empty()) error_ = "index " + index_ + " not found in vfts.indexes";
+            if (!found) error_ = "index " + index_ + " not found in vfts.indexes";
+            else if (!err.empty()) error_ = err;
+            if (no == 0) { src_ = src; idc_ = idc; txc_ = txc; max_len_ = max_len; }
         } catch (const std::exception &e) {
             std::lock_guard<std::mutex> l(mu_);
             error_ = e.what();
@@ -1104,37 +1410,74 @@ class WriteLane {
         cv_.notify_all();
         std::vector<std::string> lines;
         for (;;) {
-            std::vector<Write> batch;
+            std::vector<WriteItem> batch;
+            std::size_t ndocs = 0;
             {
                 std::unique_lock<std::mutex> l(mu_);
                 cv_.wait(l, [&] { return !queue_.empty(); });
-                while (!queue_.empty() && batch.size() < static_cast<std::size_t>(cfg.write_batch)) {
+                while (!queue_.empty() && (batch.empty() || ndocs + queue_.front().docs.size() <= static_cast<std::size_t>(cfg.write_batch))) {
+                    ndocs += queue_.front().docs.size();
                     batch.push_back(std::move(queue_.front()));
                     queue_.pop_front();
                 }
             }
-            if (!s || !error_.empty()) { for (auto &w : batch) w.done->finish(503, "{\"error\": \"" + json_escape(error_) + "\"}"); continue; }
-            std::string sql = "COPY " + src_ + " (" + idc_ + ", " + txc_ + ") FROM STDIN DELIMITER '|' ABORT ON ERROR;\n";
-            for (const Write &w : batch) {
-                sql += std::to_string(w.id) + "|";
-                copy_field(sql, w.body);
-                sql += "\n";
+            if (!s || !error_.empty()) {
+                if (!cfg.journal.empty() && error_.empty()) {      // journaled: never dropped; a new session, then again
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                    try { s.reset(new Session(user_, password_)); } catch (...) { s.reset(); }
+                    std::lock_guard<std::mutex> l(mu_);
+                    for (auto it = batch.rbegin(); it != batch.rend(); ++it) queue_.push_front(std::move(*it));
+                    continue;
+                }
+                std::lock_guard<std::mutex> l(mu_);
+                for (auto &w : batch) { queued_bytes_ -= w.bytes; if (w.done) w.done->finish(503, "{\"error\": \"" + json_escape(error_) + "\"}"); }
+                room_.notify_all();
+                continue;
             }
-            sql += "\\.";
+            std::vector<const Doc *> docs;
+            bool retry = false;
+            for (const WriteItem &w : batch) { retry |= w.retry; for (const Doc &d : w.docs) docs.push_back(&d); }
             const auto t0 = Clock::now();
-            const bool ok = s->run(sql, lines);
-            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             std::string err;
-            for (const std::string &l : lines) if (l.find("ERROR") != std::string::npos) { err = l; break; }
-            if (!ok) err = "the Vertica session ended";
+            bool ok = true;
+            if (retry && !drop_present(*s, src_, idc_, docs, err)) ok = !err.empty() && err != "the session ended";
+            if (ok && err.empty() && !docs.empty()) {
+                ok = s->run(copy_sql(src_, idc_, txc_, docs), lines);
+                err = ok ? first_error(lines) : "the Vertica session ended";
+            } else if (!ok) err = "the Vertica session ended";
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (!ok) {
+                std::fprintf(stderr, "write session %d of %s ended; reconnecting\n", no, index_.c_str());
+                try { s.reset(new Session(user_, password_)); } catch (...) { s.reset(); }
+            }
+            if (!cfg.journal.empty()) {
+                if (!ok) {      // not known whether it committed: the same documents again, leaving out those in the table
+                    std::lock_guard<std::mutex> l(mu_);
+                    for (auto it = batch.rbegin(); it != batch.rend(); ++it) { it->retry = true; queue_.push_front(std::move(*it)); }
+                    continue;
+                }
+                if (!err.empty())   // a row the table refuses: one COPY per document, the refused ones to the .rejected file
+                    for (const Doc *d : docs) {
+                        if (!s->run(copy_sql(src_, idc_, txc_, {d}), lines)) break;
+                        const std::string e1 = first_error(lines);
+                        if (!e1.empty()) reject(*d, e1);
+                    }
+                committed(batch);
+                continue;
+            }
             char took[64];
             std::snprintf(took, sizeof took, "%.3f", ms);
-            for (Write &w : batch) {
-                if (!err.empty()) w.done->finish(400, "{\"error\": \"" + json_escape(err) + "\"}");
-                else w.done->finish(200, std::string("{\"result\": \"created\", \"id\": ") + std::to_string(w.id) + ", \"took\": " + took +
-                                             ", \"batch\": " + std::to_string(batch.size()) + "}");
+            {
+                std::lock_guard<std::mutex> l(mu_);
+                for (const WriteItem &w : batch) queued_bytes_ -= w.bytes;
+                room_.notify_all();
             }
-            if (!ok) { std::fprintf(stderr, "write session %d of %s ended; reconnecting\n", no, index_.c_str()); try { s.reset(new Session(user_, password_)); } catch (...) { s.reset(); } }
+            for (WriteItem &w : batch) {
+                if (!err.empty()) w.done->finish(400, "{\"error\": \"" + json_escape(err) + "\"}");
+                else w.done->finish(200, std::string("{\"result\": \"created\", ") +
+                                             (w.bulk ? "\"count\": " + std::to_string(w.docs.size()) : "\"id\": " + std::to_string(w.docs[0].id)) +
+                                             ", \"took\": " + took + ", \"batch\": " + std::to_string(docs.size()) + "}");
+            }
         }
     }
 
@@ -1145,18 +1488,90 @@ public:
         for (int i = 0; i < cfg.writers; ++i) threads_.emplace_back([this, i] { serve(i); });
         std::unique_lock<std::mutex> l(mu_);
         cv_.wait(l, [&] { return ready_.load() == cfg.writers; });
+        if (!cfg.journal.empty() && error_.empty()) {      // a journal file only for a lane that accepts writes
+            jseq_ = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+            jfd_ = ::open(jpath(jseq_).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
+            if (jfd_ < 0) error_ = "journal: cannot create " + jpath(jseq_) + ": " + std::strerror(errno);
+            else threads_.emplace_back([this] { flush_journal(); });
+        }
     }
     ~WriteLane() { for (auto &t : threads_) t.detach(); }
     std::string error() { std::lock_guard<std::mutex> l(mu_); return error_; }
-    void submit(Write w)
+    // a text longer than the column: refused at once (with --journal; without, the COPY refuses it)
+    std::string check(const std::vector<Doc> &docs)
     {
+        if (max_len_ <= 0) return "";
+        for (const Doc &d : docs)
+            if (static_cast<long long>(d.body.size()) > max_len_)
+                return "doc_id " + std::to_string(d.id) + ": " + std::to_string(d.body.size()) + " bytes, the column " + txc_ + " holds " + std::to_string(max_len_);
+        return "";
+    }
+    void submit(WriteItem w)
+    {
+        for (const Doc &d : w.docs) w.bytes += d.body.size() + 32;
         {
-            std::lock_guard<std::mutex> l(mu_);
-            queue_.push_back(std::move(w));
+            std::unique_lock<std::mutex> l(mu_);
+            room_.wait(l, [&] { return queued_bytes_ < kMaxQueued; });
+            queued_bytes_ += w.bytes;
+            if (cfg.journal.empty()) queue_.push_back(std::move(w));
+            else jin_.push_back(std::move(w));
         }
-        cv_.notify_one();
+        if (cfg.journal.empty()) cv_.notify_one();
+        else jcv_.notify_one();
     }
 };
+
+// --journal: at the start, what the journal files still hold goes into the tables (doc_ids already
+// there are left out), then the files are removed. False (with the reason on stderr) when it fails:
+// the files stay, and the broker does not start.
+bool replay_journals()
+{
+    ::mkdir(cfg.journal.c_str(), 0700);
+    static int lock_fd = ::open((cfg.journal + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lock_fd < 0 || ::lockf(lock_fd, F_TLOCK, 0) != 0) { std::fprintf(stderr, "journal: %s is in use by another broker (or not writable)\n", cfg.journal.c_str()); return false; }
+    std::vector<std::string> files;
+    if (DIR *dir = ::opendir(cfg.journal.c_str())) {
+        while (const dirent *e = ::readdir(dir)) {
+            const std::string f = e->d_name;
+            if (f.size() > 8 && f.compare(f.size() - 8, 8, ".journal") == 0) files.push_back(f);
+        }
+        ::closedir(dir);
+    }
+    std::sort(files.begin(), files.end());
+    long long total = 0, copied = 0;
+    for (const std::string &f : files) {
+        const std::string index = f.substr(0, f.find('.'));
+        const std::string path = cfg.journal + "/" + f;
+        std::vector<Doc> docs = journal_read(path);
+        total += static_cast<long long>(docs.size());
+        if (!docs.empty()) {
+            try {
+                Session s("", "");
+                std::string src, idc, txc;
+                if (!index_source(s, index, src, idc, txc)) { std::fprintf(stderr, "journal: %s: index %s not found\n", f.c_str(), index.c_str()); return false; }
+                std::vector<const Doc *> todo;
+                for (const Doc &d : docs) todo.push_back(&d);
+                std::string err;
+                std::vector<std::string> lines;
+                if (!drop_present(s, src, idc, todo, err)) { std::fprintf(stderr, "journal: %s: %s\n", f.c_str(), err.c_str()); return false; }
+                for (std::size_t a = 0; a < todo.size(); a += static_cast<std::size_t>(cfg.write_batch)) {
+                    const std::vector<const Doc *> part(todo.begin() + static_cast<long>(a), todo.begin() + static_cast<long>(std::min(todo.size(), a + static_cast<std::size_t>(cfg.write_batch))));
+                    if (!s.run(copy_sql(src, idc, txc, part), lines) || !first_error(lines).empty()) {
+                        std::fprintf(stderr, "journal: %s: %s\n", f.c_str(), lines.empty() ? "the session ended" : first_error(lines).c_str());
+                        return false;
+                    }
+                    copied += static_cast<long long>(part.size());
+                }
+            } catch (const std::exception &e) {
+                std::fprintf(stderr, "journal: %s: %s\n", f.c_str(), e.what());
+                return false;
+            }
+        }
+        ::unlink(path.c_str());
+    }
+    if (!files.empty()) std::fprintf(stderr, "journal: %zu file(s), %lld document(s), %lld copied into the tables, the rest were there\n", files.size(), total, copied);
+    return true;
+}
 
 std::mutex lanes_mu;
 std::map<std::string, std::unique_ptr<Lane>> lanes;     // key: user \x01 password \x01 index
@@ -1231,8 +1646,8 @@ void connection(int fd)
         const std::size_t sl = path.find('/', 1);
         const std::string index = sl == std::string::npos ? "" : path.substr(1, sl - 1);
         const std::string action = sl == std::string::npos ? "" : path.substr(sl + 1);
-        if (!safe_name(index) || (action != "_search" && action != "_count" && action != "_mget" && action != "_doc")) {
-            reply(fd, 404, "{\"error\": \"POST /<index>/_search, _count, _mget or _doc\"}");
+        if (!safe_name(index) || (action != "_search" && action != "_count" && action != "_mget" && action != "_doc" && action != "_bulk")) {
+            reply(fd, 404, "{\"error\": \"POST /<index>/_search, _count, _mget, _doc or _bulk\"}");
             continue;
         }
         std::string probe;
@@ -1248,19 +1663,32 @@ void connection(int fd)
             password = up.substr(c + 1);
         }
         auto p = std::make_shared<Pending>();
-        if (action == "_doc") {     // a new document: {"id": <doc_id>, "body": "<text>"}
-            Write w;
-            const std::size_t ip = body.find("\"id\"");
-            const std::size_t ic = ip == std::string::npos ? ip : body.find(':', ip);
-            char *e = nullptr;
-            if (ic != std::string::npos) w.id = std::strtoll(body.c_str() + ic + 1, &e, 10);
-            if (ic == std::string::npos || e == body.c_str() + ic + 1 || !json_string(body, "body", w.body)) {
-                reply(fd, 400, "{\"error\": \"body: {\\\"id\\\": <doc_id>, \\\"body\\\": \\\"...\\\"}\"}");
-                continue;
+        if (action == "_doc" || action == "_bulk") {
+            WriteItem w;
+            if (action == "_doc") {     // a new document: {"id": <doc_id>, "body": "<text>"}
+                Doc d;
+                const std::size_t ip = body.find("\"id\"");
+                const std::size_t ic = ip == std::string::npos ? ip : body.find(':', ip);
+                char *e = nullptr;
+                if (ic != std::string::npos) d.id = std::strtoll(body.c_str() + ic + 1, &e, 10);
+                if (ic == std::string::npos || e == body.c_str() + ic + 1 || !json_string(body, "body", d.body)) {
+                    reply(fd, 400, "{\"error\": \"body: {\\\"id\\\": <doc_id>, \\\"body\\\": \\\"...\\\"}\"}");
+                    continue;
+                }
+                w.docs.push_back(std::move(d));
+            } else {                    // new documents: {"docs": [{"id": <doc_id>, "body": "<text>"}, ...]}
+                std::string why;
+                if (!json_docs(body, w.docs, why)) {
+                    reply(fd, 400, "{\"error\": \"" + json_escape(why) + "; body: {\\\"docs\\\": [{\\\"id\\\": <doc_id>, \\\"body\\\": \\\"...\\\"}, ...]}\"}");
+                    continue;
+                }
+                w.bulk = true;
             }
             WriteLane *wl = write_lane_for(user, password, index);
             const std::string werr = wl->error();
             if (!werr.empty()) { reply(fd, 401, "{\"error\": \"" + json_escape(werr) + "\"}"); continue; }
+            const std::string lerr = wl->check(w.docs);
+            if (!lerr.empty()) { reply(fd, 400, "{\"error\": \"" + json_escape(lerr) + "\"}"); continue; }
             w.done = p;
             wl->submit(std::move(w));
             p->wait();
@@ -1331,6 +1759,11 @@ int main(int argc, char **argv)
     cfg.workers = std::max(0, std::atoi(opt(argc, argv, "--workers", "0")));
     cfg.writers = std::max(1, std::atoi(opt(argc, argv, "--writers", "1")));
     cfg.write_batch = std::max(1, std::atoi(opt(argc, argv, "--write-batch", "4096")));
+    cfg.journal = opt(argc, argv, "--journal", "");
+    if (!cfg.journal.empty()) {
+        if (cfg.journal[0] != '/') { std::fprintf(stderr, "--journal needs an absolute directory\n"); return 2; }
+        if (!replay_journals()) return 1;
+    }
     const std::string docs_mode = opt(argc, argv, "--docs", "store");
     if (docs_mode != "store" && docs_mode != "direct" && docs_mode != "input" && docs_mode != "serve") { std::fprintf(stderr, "--docs store|direct|input\n"); return 2; }
     cfg.docs_direct = docs_mode == "direct";

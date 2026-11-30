@@ -315,7 +315,21 @@ if [ -x build/tools/vfts_broker ] && command -v curl > /dev/null; then
     sleep 1
     show "_doc" 9397 _doc '{"id": 7, "body": "Signed contract: the indemnity clause is final."}' '"created"'
     show "found" 9397 _search '{"query": "\"indemnity clause\""}' '"id": 7'
+    echo; echo "-- many new documents in one request (POST /<index>/_bulk, 0.8.0): one COPY"
+    show "_bulk" 9397 _bulk '{"docs": [{"id": 8, "body": "Invoice 8: payment received."}, {"id": 9, "body": "Invoice 9: payment overdue."}]}' '"count": 2'
+    show "found" 9397 _count '{"query": "invoice AND payment"}' '"count": 2'
     kill $bp 2> /dev/null; wait $bp 2> /dev/null
+    J=/tmp/vfts_examples_journal.$$
+    echo; echo "-- writes acknowledged from the broker's journal on disk (--journal, 0.8.0), copied into the table behind it"
+    echo "build/tools/vfts_broker --port 9396 --schema $S --mode sql --view live --journal /tmp/vfts_journal &"
+    build/tools/vfts_broker --port 9396 --schema "$S" --mode sql --view live --journal "$J" > /dev/null 2>&1 &
+    bp=$!
+    sleep 1
+    show "_doc" 9396 _doc '{"id": 10, "body": "Journal entry: the indemnity cap was raised."}' '"journaled": true'
+    sleep 1
+    show "found" 9396 _search '{"query": "\"indemnity cap\""}' '"id": 10'
+    kill $bp 2> /dev/null; wait $bp 2> /dev/null
+    rm -rf "$J"
 fi
 
 [ "$NODES" = 1 ] && ex "drop_docs: remove the document store" "CALL vfts.drop_docs('notes');"

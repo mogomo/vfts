@@ -58,17 +58,40 @@ refuse to search, rather than search the masked text ([Access policies](#access-
 
 **Contents**
 
-- New: [Improvements in 0.7.0](#improvements-in-070-less-memory-and-an-index-split-across-nodes)
+- New: [Improvements in 0.8.0](#improvements-in-080-writes-at-the-rate-of-a-document-database) · [in 0.7.0](#improvements-in-070-less-memory-and-an-index-split-across-nodes)
 - Start: [Quick start](#quick-start) · [Install](#install) ([first install](#first-install), [remove](#remove-vfts), [after a Vertica upgrade](#after-a-vertica-server-upgrade), [upgrade vfts](#upgrade-vfts), [new nodes](#new-nodes-and-new-subclusters)) · [Prepare a table](#prepare-a-table)
 - Use: [Reference](#reference) ([how to call the functions](#how-to-call-the-functions), [at a glance](#every-procedure-and-function-at-a-glance))
   - [Index management](#index-management): [create_index](#create_index), [info](#info), [tinfo](#tinfo), [refresh_index](#refresh_index), [merge](#merge), [rebuild](#rebuild), [load_all](#load_all), [maintain](#maintain), [cleanup](#cleanup), [check_access](#check_access), [alter_index](#alter_index), [export_index](#export_index), [import_index](#import_index), [drop_index](#drop_index), [add_attribute](#add_attribute), [refresh_attributes](#refresh_attributes-refresh_attribute), [drop_attribute](#drop_attribute), [the views](#the-views-_live-and-_snap), [access policies](#access-policies)
   - [Search functions](#search-functions): [tsearch](#tsearch), [tcount](#tcount), [tmatch](#tmatch), [tserve and vfts_broker](#tserve-and-vfts_broker-many-clients), [a split index](#a-split-index-split_nodes-and-vfts_broker---split), [tsnippet](#tsnippet), [hybrid](#hybrid), [tokenize](#tokenize), [tversion](#tversion)
-  - [Documents (0.6.0)](#documents-060): [refresh_docs](#refresh_docs), [drop_docs](#drop_docs), [_mget, fetch and _doc](#vfts_broker-_mget-fetch-and-_doc), [--docs store, direct, input](#vfts_broker---docs-store-direct-input), [vfts_cli terms](#vfts_cli-terms)
+  - [Documents (0.6.0)](#documents-060): [refresh_docs](#refresh_docs), [drop_docs](#drop_docs), [_mget, fetch and _doc](#vfts_broker-_mget-fetch-and-_doc), [_bulk and --journal](#vfts_broker-_bulk-and---journal-080), [--docs store, direct, input](#vfts_broker---docs-store-direct-input), [vfts_cli terms](#vfts_cli-terms)
   - [Query syntax](#query-syntax), [Filter syntax](#filter-syntax)
   - [Search patterns](#search-patterns), [Semantic search](#semantic-search)
 - Understand: [What it does](#what-it-does) · [Languages](#languages) · [No rebuild after loads, updates or upgrades](#no-rebuild-after-new-loads-updates-or-upgrades) · [How it was tested](#how-it-was-tested)
 - Measure: [Performance](#performance) ([less memory than the index](#less-memory-than-the-index-070)) · [Run the benchmark yourself](#run-the-benchmark-yourself) ([httpload](#httpload))
 - More: [FAQ](#faq) · [Changes](#changes) · [Restrictions and future work](#restrictions-and-future-work) · [Files](#files) · [License](#license) · [Disclaimer](#disclaimer)
+
+## Improvements in 0.8.0: writes at the rate of a document database
+
+- **Many documents in one request.** New endpoint `POST /<index>/_bulk` of `vfts_broker`: a batch
+  of documents goes into the table with one COPY.
+- **Writes acknowledged from a journal.** New option `vfts_broker --journal <dir>`: a write is
+  acknowledged once it is in the broker's journal on disk, and copied into the table in large
+  batches behind it. That is how a document database acknowledges a write, and a stream of single
+  documents no longer waits for a Vertica commit each.
+
+| 32 clients (benchmark against MongoDB, Enron) | vfts 0.6.0 and 0.7.0 | vfts 0.8.0 |
+|---|---:|---:|
+| One document per request, documents per second into the table | 1,263 (each answered after its commit) | **18,904** (`--journal`) |
+| One write, one client | 12.3 ms | **0.57 ms** (`--journal`) |
+| 1,000 documents per request, documents per second | (no `_bulk`) | **39,801** (`_bulk`; MS MARCO **87,960**) |
+| A new document searchable after (median) | 25 ms | **31 ms** (`--journal`; MongoDB Search 802 ms) |
+
+MongoDB on the same machine, the same day: 7,243 documents per second one per request, 1.52 ms for
+one write, 11,045 per second with 1,000 per request (every number:
+[vertica-vs-mongodb, New documents](https://github.com/mogomo/vertica-vs-mongodb#new-documents-writes)).
+
+The SQL functions and the indexes do not change (no rebuild). Reference:
+[_bulk and --journal](#vfts_broker-_bulk-and---journal-080).
 
 ## Improvements in 0.7.0: less memory, and an index split across nodes
 
@@ -653,6 +676,7 @@ A search, part by part:
 | Documents by id, and searches with their documents, without a statement each | [refresh_docs](#refresh_docs), [_mget, fetch](#vfts_broker-_mget-fetch-and-_doc) | `CALL vfts.refresh_docs('docs');` |
 | Remove the document store | [drop_docs](#drop_docs) | `CALL vfts.drop_docs('docs');` |
 | New documents over HTTP, with group commit | [_doc](#vfts_broker-_mget-fetch-and-_doc) | `POST /docs/_doc {"id": 7, "body": "..."}` |
+| Many new documents in one request; writes acknowledged from a journal on disk | [_bulk, --journal](#vfts_broker-_bulk-and---journal-080) | `POST /docs/_bulk {"docs": [...]}`; `vfts_broker --journal /var/lib/vfts_journal` |
 
 The query language is in [Query syntax](#query-syntax), the filters in [Filter syntax](#filter-syntax).
 
@@ -2434,7 +2458,7 @@ compiler and flags, the ICU version, and the Snowball stemmers linked in.
 SELECT version, build, icu FROM (SELECT vfts.tversion() OVER()) v;
     version |                       build                        | icu  
    ---------+----------------------------------------------------+------
-    0.7.0   | -O3 -ffp-contract=off -std=c++17 x86_64 g++-15.2.0 | 79.1
+    0.8.0   | -O3 -ffp-contract=off -std=c++17 x86_64 g++-15.2.0 | 79.1
    (1 row)
 ```
 
@@ -2567,6 +2591,60 @@ curl -s -XPOST localhost:9397/notes/_doc -d '{"id": 7, "body": "Signed contract:
    {"result": "created", "id": 7, "took": 8.862, "batch": 1}
 curl -s -XPOST localhost:9397/notes/_search -d '{"query": "\"indemnity clause\""}'
    {"took": 7.138, "batch": 1, "hits": [{"id": 7, "score": 1.16413652896881}]}
+```
+
+#### vfts_broker: _bulk and --journal (0.8.0)
+
+**Syntax**
+
+    POST /<index>/_bulk    {"docs": [{"id": <doc_id>, "body": "<text>"}, ...]}
+                           -> {"result": "created", "count": <documents>, "took": <ms>, "batch": <documents in the COPY>}
+
+    build/tools/vfts_broker --port port --schema schema [--mode sql | serve]
+                            [--journal <absolute directory>] [--writers n] [--write-batch n] ...
+
+- `_bulk` adds many rows to the index's source table in one request, the way an application loads
+  a batch: all of them go into one `COPY` (with whatever else waits, up to `--write-batch`
+  documents; a larger request alone), which commits. Other keys of a document are ignored. The
+  answer comes after the commit, unless `--journal` is set.
+- `--journal <dir>`: `_doc` and `_bulk` are answered once the documents are in the broker's
+  journal on disk (written and `fdatasync`ed; every request that waits shares one fsync), with
+  `"journaled": true`. The write sessions copy the journaled documents into the table behind it,
+  in batches as large as what waits; a document is searchable once its COPY committed (in the
+  benchmark against MongoDB: within about a second at 23,000 documents per second). This is how
+  a database with a write-ahead log acknowledges a write; the documents survive a crash of the
+  broker or of Vertica.
+  - Before it answers anything for a user, the broker checks that user's `INSERT` privilege on the
+    table and the text column's length; a text longer than the column is refused at once.
+  - The journal holds one file per user and index at a time (`<dir>/<index>.<user in hex>.<n>.journal`);
+    a file is removed when all its documents are committed.
+  - When the broker starts, it copies what is left in the journal into the tables, as the user of
+    the environment (`VSQL_USER`, which needs `INSERT` on them), leaves out the doc_ids already
+    there (doc_ids are unique: [Prepare a table](#prepare-a-table)) and removes the files. If that
+    fails, the broker does not start and the files stay.
+  - A row that the table still refuses after it was acknowledged goes to
+    `<dir>/<index>.<user in hex>.rejected` (its doc_id and Vertica's message) and to the
+    broker's error output.
+  - One broker per journal directory (a second one does not start); keep the directory on a local
+    disk of the broker's machine.
+- Without `--journal`, `_doc` and `_bulk` are answered after their COPY committed, as in 0.6.0.
+
+**Examples**
+
+```
+build/tools/vfts_broker --port 9397 --schema ex --mode sql --view live &
+curl -s -XPOST localhost:9397/notes/_bulk -d '{"docs": [{"id": 8, "body": "Invoice 8: payment received."}, {"id": 9, "body": "Invoice 9: payment overdue."}]}'
+   {"result": "created", "count": 2, "took": 7.006, "batch": 2}
+curl -s -XPOST localhost:9397/notes/_count -d '{"query": "invoice AND payment"}'
+   {"took": 11.554, "batch": 1, "count": 2}
+```
+
+```
+build/tools/vfts_broker --port 9396 --schema ex --mode sql --view live --journal /tmp/vfts_journal &
+curl -s -XPOST localhost:9396/notes/_doc -d '{"id": 10, "body": "Journal entry: the indemnity cap was raised."}'
+   {"result": "created", "id": 10, "journaled": true, "took": 0.011, "batch": 1}
+curl -s -XPOST localhost:9396/notes/_search -d '{"query": "\"indemnity cap\""}'
+   {"took": 7.335, "batch": 1, "hits": [{"id": 6, "score": 1.12794673442841}, {"id": 10, "score": 1.06031513214111}]}
 ```
 
 #### vfts_broker: --docs store, direct, input
@@ -3030,6 +3108,11 @@ vfts against Elasticsearch 9.5.6 and OpenSearch 3.10.0, on one machine, with the
 equivalent analyzers and the same queries. Every number below is in `bench/results/` (the full
 tables: [bench/results/summary.md](bench/results/summary.md)), and one script runs it all again
 ([Run the benchmark yourself](#run-the-benchmark-yourself)).
+
+**Minimum numbers for Vertica.** Everything here ran on one machine, with Vertica 26.3 on one node.
+More capacity comes for sure from more nodes, including Vertica's new compute-only nodes, and from
+more memory: each node serves its own share of the searches. Vertica 26.4 (not GA yet) adds
+performance improvements that these numbers do not include.
 
 **In short.**
 
@@ -3635,6 +3718,21 @@ SQL (UNION ALL, `vfts.hybrid` with weights).
 
 What changed in each version, and what to do after the upgrade (newest first). Upgrade:
 `git pull && ./install.sh` ([Upgrade vfts](#upgrade-vfts)).
+
+**0.8.0.** Writes at the rate of a document database
+([Improvements in 0.8.0](#improvements-in-080-writes-at-the-rate-of-a-document-database)), made from
+the write tests of the benchmark against MongoDB:
+
+- **`_bulk`**: new endpoint of `vfts_broker`, `POST /<index>/_bulk {"docs": [{"id", "body"}, ...]}`:
+  many documents, one COPY.
+- **`--journal <dir>`**: new option of `vfts_broker`: `_doc` and `_bulk` acknowledged once in the
+  broker's journal on disk (fsync), copied into the table behind it; what is left in the journal
+  goes into the tables when the broker starts. The user's `INSERT` privilege and the text
+  column's length are checked before anything is acknowledged.
+- Tests: `tests/sql/test_writes.sh` (in `run_all.sh`).
+
+After the upgrade: nothing; indexes are unchanged (the new parts are in `vfts_broker`). `--journal` is off
+until you set it.
 
 **0.7.0.** Less memory, and an index split across nodes
 ([Improvements in 0.7.0](#improvements-in-070-less-memory-and-an-index-split-across-nodes)), made from

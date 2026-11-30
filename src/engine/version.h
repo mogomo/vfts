@@ -3,7 +3,7 @@
 #define VFTS_ENGINE_VERSION_H
 
 namespace vfts {
-constexpr const char *LIBRARY_VERSION = "0.7.0";
+constexpr const char *LIBRARY_VERSION = "0.8.0";
 }
 
 #ifndef VFTS_BUILD_FLAGS
