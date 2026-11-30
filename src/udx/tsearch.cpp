@@ -73,7 +73,7 @@ private:
         auto li = v.open(resolve_cache_dir(s), index, srv.getUserName());
         v.warn_long_tail(srv, s, index);
         const auto t2 = clk::now();
-        std::unique_ptr<vfts::Searcher> sp = v.searcher(*li);
+        std::unique_ptr<vfts::Searcher> sp = v.searcher(*li, s.text("split_nodes", ""), srv.getCurrentNodeName());
         vfts::Searcher &searcher = *sp;
         searcher.ready();
         const auto t3 = clk::now();

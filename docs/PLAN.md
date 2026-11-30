@@ -140,3 +140,47 @@ by an attribute 6 to 15 times slower.
 - [x] functionality tests with the new names on Ubuntu (unfenced) and Eon (fenced): engine tests, the SQL suites,
       install.sh, uninstall, examples.sh: all passed (169 SQL checks on each); the README examples equal a new
       run apart from the version; bench/report.py on the renamed files gives the same tables
+
+### M12 a node with less memory than its index
+- [x] found (benchmark repository vertica-vs-mongodb, bench/memlimit): the node cache was mapped with MADV_WILLNEED
+      only, so every page a search missed came with the kernel's read-around (read_ahead_kb, 1 MB on the test disk);
+      with a file cache of 10% of the node cache, Enron fell from 7,176 to 14 searches per second (1.8 TB read for
+      16,000 searches), MS MARCO at 25% from 3,317 to 856
+- [x] MADV_RANDOM after MADV_WILLNEED (src/engine/cache.cpp): the file is read ahead once, a later miss reads its page
+- [x] a list reads its own bytes ahead (src/engine/postings.h, PostingIter): at open, the start of its metadata and
+      blocks (at most 256 KB each, never past the list's end, nothing for a list under 32 KB), then the next 256 KB
+      while reading goes on in order; a far skip asks for nothing
+- [x] memory test again after the test machine's BIOS fix (lost NVMe interrupts made single reads wait 30 s):
+      vfts 0.6.0, this build (0.7.0), MongoDB Search, all runs without disk timeouts or errors; README of the
+      benchmark repository: "When the index does not fit in memory"
+
+### M13 the node cache split across nodes
+Every node holds every segment today, so nodes add speed, not room. Measured on MS MARCO (one 2,658 MB segment):
+postings 48%, positions 18%, count bitmaps 18%, dictionary and statistics sections 12%, per-document arrays 4%.
+- [x] first version (0.7.0): the split is a parameter of the search, not of the index (`split_nodes` on tsearch,
+      tcount, tmatch, tserve; `vfts_broker --split`). Each segment has an owner (largest first, to the node with the
+      fewest bytes so far; every node computes the same owners); a node searches only its own segments and looks up
+      terms in all of them, so the statistics are the whole index's and the merged top k equals the unsplit one,
+      scores included (tests/sql/test_split.sh). Every node still keeps every segment file: memory saved, not disk
+- [x] dictionary read-ahead for the segments a node does not own (split_prefetch_dictionaries: header, terms, term
+      statistics, stem groups; once per segment and process, only when they fit in half the free memory)
+- [ ] index option `split` (later: stored ownership and stubs instead of every segment on every node) (alter_index; Enterprise, or an Eon subcluster): each segment has an owner node (by size,
+      balanced); a node keeps its own segments in full and a stub of every other segment (header and dictionary
+      sections only: terms, TermInfo, stems, groups), so df, N, average length and every pattern's expansions stay
+      the index's, and scores equal the unsplit index (tests: digest of split = unsplit)
+- [ ] tombstones of a segment are known only to its owner (dead counts walk postings): the owner computes them, they
+      travel through the index tables like segments, every node's generation file carries all of them (and the dead
+      documents' lengths, for N and the average length)
+- [ ] tload/thave/load_missing per owner; a node that joins or leaves moves ownership at the next refresh or load_all
+- [ ] merge policy for split indexes: one segment per node (balanced), not one segment
+- [x] tserve on every node of the subcluster (OVER(PARTITION NODES)), each connecting to the broker over TCP
+      (endpoint `tcp:<address>:<port>`); vfts_broker sends every request to all of them and merges (hits: score
+      desc, doc_id; counts: added up); `_count` with "by", `_mget` and "fetch" answer 400 for a split index
+- [ ] first version serves the snapshot (_snap, as tserve does today); the live tail's masks subtract from df by
+      walking postings, which only the owner can: the live view of a split index needs the masks' df from every
+      node (later)
+- [ ] document store split by owner (fetch and _mget from the owner of the doc_id's segment) (later)
+- [x] test on the Eon cluster (3 nodes of 2 cores and 15 GB, shared virtual storage), MS MARCO x8 (23.8 GB index):
+      one node holds only about half of it in memory, split holds a third per node (9.5 GB); 6 clients: one node
+      0.222 searches per second, split 0.251 (0.162 before the dictionary read-ahead), replicated 0.489; all
+      disk-bound. README: "Improvements in 0.7.0"

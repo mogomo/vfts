@@ -41,6 +41,9 @@
 #include "../engine/analyzer.h"
 #include "../engine/docstore.h"
 
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -50,6 +53,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <list>
@@ -227,9 +231,27 @@ private:
         const std::string index = read_index_name(s);
         const std::string endpoint = s.text("endpoint", "");
         const std::string token = s.text("token", "");
-        if (endpoint.empty() || endpoint.size() >= sizeof(sockaddr_un::sun_path)) fail("parameter endpoint (a Unix socket path) is required");
         if (token.size() < 16) fail("parameter token (at least 16 characters) is required");
-        {
+        // a split index (parameter split_nodes): the statement runs on every node and the broker is
+        // on one of them, so the endpoint is tcp:<numeric address>:<port> (no name lookup, port
+        // 1024 or above); else the broker's Unix socket on this node
+        const bool tcp = endpoint.rfind("tcp:", 0) == 0;
+        std::string tcp_host, tcp_port;
+        if (tcp) {
+            if (s.text("split_nodes", "").empty()) fail("a tcp: endpoint is for a split index only (parameter split_nodes)");
+            const std::string hp = endpoint.substr(4);
+            const std::size_t c = hp.rfind(':');
+            if (c == std::string::npos || c == 0) fail("endpoint tcp:<address>:<port>");
+            tcp_host = hp.substr(0, c);
+            if (tcp_host.size() > 2 && tcp_host.front() == '[' && tcp_host.back() == ']') tcp_host = tcp_host.substr(1, tcp_host.size() - 2);
+            tcp_port = hp.substr(c + 1);
+            const long port = std::strtol(tcp_port.c_str(), nullptr, 10);
+            if (tcp_port.empty() || tcp_port.find_first_not_of("0123456789") != std::string::npos || port < 1024 || port > 65535)
+                fail("endpoint tcp:<address>:<port>: the port must be 1024 to 65535");
+        } else if (endpoint.empty() || endpoint.size() >= sizeof(sockaddr_un::sun_path)) {
+            fail("parameter endpoint (a Unix socket path) is required");
+        }
+        if (!tcp) {
             // only a broker's socket: <dir>/vfts_broker.<name>.sock, a socket file (so that the
             // function cannot be pointed at other local services)
             const std::size_t sl = endpoint.rfind('/');
@@ -265,7 +287,7 @@ private:
         auto li = v.open(resolve_cache_dir(s), index, srv.getUserName());
         v.warn_long_tail(srv, s, index);
         const vfts::AnalyzerOptions aopts = parse_index_options(li->options);
-        std::unique_ptr<vfts::Searcher> sp = v.searcher(*li);
+        std::unique_ptr<vfts::Searcher> sp = v.searcher(*li, s.text("split_nodes", ""), srv.getCurrentNodeName());
         vfts::Searcher &searcher = *sp;
         searcher.ready();
         const bool open_access = li->access == "open" || li->access.empty();
@@ -279,15 +301,36 @@ private:
             : open_access ? "index " + index + " has no document store: run CALL vfts.refresh_docs('" + index + "') (or serve with docs='input')"
                           : "the document store serves only an index without access policies (access " + li->access + "): serve with docs='input'";
 
-        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-        if (fd < 0) fail("socket: " + std::string(std::strerror(errno)));
-        sockaddr_un a{};
-        a.sun_family = AF_UNIX;
-        std::memcpy(a.sun_path, endpoint.data(), endpoint.size());
-        if (::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) != 0) {
-            const std::string e = std::strerror(errno);
-            ::close(fd);
-            fail("cannot connect to " + endpoint + ": " + e);
+        int fd = -1;
+        if (tcp) {
+            addrinfo hints{}, *ai = nullptr;
+            hints.ai_socktype = SOCK_STREAM;
+            hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+            const int rc = ::getaddrinfo(tcp_host.c_str(), tcp_port.c_str(), &hints, &ai);
+            if (rc != 0 || !ai) fail("endpoint " + endpoint + ": not a numeric address and port (" + ::gai_strerror(rc) + ")");
+            fd = ::socket(ai->ai_family, SOCK_STREAM, 0);
+            const int e0 = errno;
+            if (fd < 0) { ::freeaddrinfo(ai); fail("socket: " + std::string(std::strerror(e0))); }
+            if (::connect(fd, ai->ai_addr, ai->ai_addrlen) != 0) {
+                const std::string e = std::strerror(errno);
+                ::freeaddrinfo(ai);
+                ::close(fd);
+                fail("cannot connect to " + endpoint + ": " + e);
+            }
+            ::freeaddrinfo(ai);
+            const int one = 1;
+            ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);   // small frames: answer at once
+        } else {
+            fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+            if (fd < 0) fail("socket: " + std::string(std::strerror(errno)));
+            sockaddr_un a{};
+            a.sun_family = AF_UNIX;
+            std::memcpy(a.sun_path, endpoint.data(), endpoint.size());
+            if (::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) != 0) {
+                const std::string e = std::strerror(errno);
+                ::close(fd);
+                fail("cannot connect to " + endpoint + ": " + e);
+            }
         }
         const std::string hello = "VFTS1 " + token + "\n";
         if (!write_all(fd, hello.data(), hello.size())) { ::close(fd); fail("channel closed at the start"); }

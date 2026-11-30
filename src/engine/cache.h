@@ -120,6 +120,10 @@ std::vector<CacheDirEntry> list_caches(const std::string &cache_dir);
 // not have yet: a rename, or a copy and remove across file systems. Returns the names moved.
 std::vector<std::string> adopt_caches(const std::string &from_dir, const std::string &to_dir);
 
+// The memory this process may still fill with file pages: MemAvailable, and below its cgroup's
+// limit (v1 or v2) what the cgroup does not use yet. ~0 when nothing can be read.
+std::uint64_t memory_available();
+
 } // namespace vfts
 
 #endif

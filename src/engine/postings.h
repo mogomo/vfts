@@ -1,10 +1,21 @@
 // Reading the postings of one term of a segment: documents in docno order, their tf and their
 // positions. Blocks of 128 documents are decoded when first touched; positions are decoded only
 // for documents that ask for them (phrase and proximity checks).
+//
+// Reading ahead: the node cache is mapped with MADV_RANDOM (cache.cpp), so a page that is not in
+// memory is read alone, never with the kernel's read-around. Instead a list asks the kernel for
+// its own bytes: when it opens, the start of its metadata and of its blocks (at most
+// PREFETCH_WINDOW each, never past the list's end; nothing for a list under PREFETCH_MIN), then
+// the next window each time reading reaches the end of the last one in order. A far skip asks for
+// nothing: its page is read when touched. So a node whose memory is smaller than its index reads
+// what searches use, in large requests, and nothing else.
 #ifndef VFTS_ENGINE_POSTINGS_H
 #define VFTS_ENGINE_POSTINGS_H
 
 #include "segment.h"
+
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -13,6 +24,20 @@
 namespace vfts {
 
 constexpr std::uint32_t NO_DOC = 0xFFFFFFFFu;
+constexpr std::size_t PREFETCH_WINDOW = 256 * 1024;
+constexpr std::size_t PREFETCH_MIN = 32 * 1024;     // shorter lists: no prefetch
+constexpr std::size_t MAX_BLOCK_BYTES = 2 + 2 * BLOCK * 4;    // doc_bits, tf_bits, 128 x 32 bits twice
+
+// Asks the kernel to read [p, p + n) of a mapping ahead, asynchronously (no effect on pages that are
+// in memory, nor on memory that is not a file mapping).
+inline void prefetch_range(const void *p, std::size_t n)
+{
+    if (!n) return;
+    static const std::uintptr_t page = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE));
+    const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(p) & ~(page - 1);
+    const std::uintptr_t e = reinterpret_cast<std::uintptr_t>(p) + n;
+    ::madvise(reinterpret_cast<void *>(a), e - a, MADV_WILLNEED);
+}
 
 class PostingIter {
 public:
@@ -46,6 +71,17 @@ public:
             l1_ = reinterpret_cast<const L1Meta *>(seg.postings() + ti.post_off + sizeof(Impacts) + n_blocks_ * sizeof(BlockMeta));
             data_ = reinterpret_cast<const std::uint8_t *>(l1_ + l1_count(n_blocks_));
             block_n_ = 0;
+            // a list of a few pages is read by its first miss: no system call for it (a pattern
+            // can open many thousands of short lists)
+            const auto *head = reinterpret_cast<const std::uint8_t *>(term_imp_);
+            data_len_ = meta_[n_blocks_ - 1].data_off + MAX_BLOCK_BYTES;    // at most: the last block's size is in its data
+            if (static_cast<std::size_t>(data_ - head) + data_len_ > PREFETCH_MIN) {
+                prefetch_range(head, std::min<std::size_t>(data_ - head, PREFETCH_WINDOW));
+                pf_end_ = std::min(data_len_, PREFETCH_WINDOW);
+                prefetch_range(data_, pf_end_);
+            } else {
+                pf_end_ = data_len_;
+            }
         }
         block_ = 0;
         tfs_stale_ = false;
@@ -230,6 +266,17 @@ private:
         const BlockMeta &m = meta_[b];
         const std::uint32_t n = b + 1 < n_blocks_ ? BLOCK : df_ - b * BLOCK;
         const std::uint8_t *p = data_ + m.data_off;
+        if (m.data_off + MAX_BLOCK_BYTES > pf_end_ && pf_end_ < data_len_) {
+            // reading in order reached the end of what was asked for: ask for the next window;
+            // a far skip asks for nothing (only the pages it touches are read)
+            const bool in_order = (decoded_ != NO_DOC && b == decoded_ + 1) || m.data_off <= pf_end_ + PREFETCH_WINDOW / 4;
+            if (in_order) {
+                const std::size_t from = std::max<std::size_t>(pf_end_, m.data_off);
+                const std::size_t to = std::min(data_len_, from + PREFETCH_WINDOW);
+                prefetch_range(data_ + from, to - from);
+                pf_end_ = to;
+            }
+        }
         const std::uint32_t db = p[0];
         unpack_bits(p + 2, n, db, docs_);
         std::uint32_t prev = b == 0 ? NO_DOC : meta_[b - 1].last_doc;     // NO_DOC + 1 wraps to 0
@@ -256,6 +303,7 @@ private:
     const std::uint8_t *norms_ = nullptr;
     Impacts single_imp_{};
     const std::uint8_t *data_ = nullptr;
+    std::size_t data_len_ = 0, pf_end_ = 0;     // the block data's length (at most), what was prefetched
     const std::uint8_t *pos_base_ = nullptr;
     std::uint32_t block_ = 0, decoded_ = NO_DOC, block_n_ = 0, i_ = 0, doc_ = NO_DOC;
     std::uint32_t docs_[BLOCK];

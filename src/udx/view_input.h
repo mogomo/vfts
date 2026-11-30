@@ -32,6 +32,7 @@
 #include "../engine/parallel.h"
 #include "../engine/search.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -130,10 +131,38 @@ struct ViewInput {
     }
 
     // A searcher over the index, with the masks and the live tail of these rows.
-    std::unique_ptr<vfts::Searcher> searcher(const vfts::LoadedIndex &li) const
+    // split_nodes (parameter split_nodes, comma-separated node names) and me (this node): a split
+    // index, this node searches only the segments it owns, and the live tail if it is the first
+    // of the nodes in name order (every node reads the same view rows: they count for the
+    // statistics everywhere)
+    std::unique_ptr<vfts::Searcher> searcher(const vfts::LoadedIndex &li, const std::string &split_nodes = std::string(),
+                                             const std::string &me = std::string()) const
     {
         const vfts::AnalyzerOptions aopts = parse_index_options(li.options);
-        std::unique_ptr<vfts::Searcher> s(new vfts::Searcher(aopts, li.refs));
+        std::vector<vfts::SegmentRef> refs = li.refs;
+        bool tail_owned = true;
+        if (!split_nodes.empty()) {
+            std::vector<std::string> nodes;
+            std::size_t pos = 0;
+            while (pos <= split_nodes.size()) {
+                std::size_t c = split_nodes.find(',', pos);
+                if (c == std::string::npos) c = split_nodes.size();
+                std::string n = split_nodes.substr(pos, c - pos);
+                n.erase(0, n.find_first_not_of(" \t"));
+                n.erase(n.find_last_not_of(" \t") + 1);
+                if (!n.empty()) nodes.push_back(n);
+                pos = c + 1;
+            }
+            if (nodes.empty()) fail("split_nodes names no node");
+            try {
+                const std::vector<bool> own = vfts::split_owned(refs, nodes, me);
+                for (std::size_t i = 0; i < refs.size(); ++i) refs[i].owned = own[i];
+            } catch (const std::exception &e) { fail(e.what()); }
+            vfts::split_prefetch_dictionaries(refs);     // the other segments' dictionaries, read ahead once
+            tail_owned = me == *std::min_element(nodes.begin(), nodes.end());
+        }
+        std::unique_ptr<vfts::Searcher> s(new vfts::Searcher(aopts, refs));
+        s->set_tail_owned(tail_owned);
         if (!mask.empty()) s->mask(mask);
         if (!tail.empty()) {
             vfts::SegmentBuilder b(aopts);

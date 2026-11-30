@@ -58,80 +58,61 @@ refuse to search, rather than search the masked text ([Access policies](#access-
 
 **Contents**
 
-- New: [Improvements in 0.5.0](#improvements-in-050-an-index-that-looks-after-itself)
+- New: [Improvements in 0.7.0](#improvements-in-070-less-memory-and-an-index-split-across-nodes)
 - Start: [Quick start](#quick-start) · [Install](#install) ([first install](#first-install), [remove](#remove-vfts), [after a Vertica upgrade](#after-a-vertica-server-upgrade), [upgrade vfts](#upgrade-vfts), [new nodes](#new-nodes-and-new-subclusters)) · [Prepare a table](#prepare-a-table)
 - Use: [Reference](#reference) ([how to call the functions](#how-to-call-the-functions), [at a glance](#every-procedure-and-function-at-a-glance))
   - [Index management](#index-management): [create_index](#create_index), [info](#info), [tinfo](#tinfo), [refresh_index](#refresh_index), [merge](#merge), [rebuild](#rebuild), [load_all](#load_all), [maintain](#maintain), [cleanup](#cleanup), [check_access](#check_access), [alter_index](#alter_index), [export_index](#export_index), [import_index](#import_index), [drop_index](#drop_index), [add_attribute](#add_attribute), [refresh_attributes](#refresh_attributes-refresh_attribute), [drop_attribute](#drop_attribute), [the views](#the-views-_live-and-_snap), [access policies](#access-policies)
-  - [Search functions](#search-functions): [tsearch](#tsearch), [tcount](#tcount), [tmatch](#tmatch), [tserve and vfts_broker](#tserve-and-vfts_broker-many-clients), [tsnippet](#tsnippet), [hybrid](#hybrid), [tokenize](#tokenize), [tversion](#tversion)
+  - [Search functions](#search-functions): [tsearch](#tsearch), [tcount](#tcount), [tmatch](#tmatch), [tserve and vfts_broker](#tserve-and-vfts_broker-many-clients), [a split index](#a-split-index-split_nodes-and-vfts_broker---split), [tsnippet](#tsnippet), [hybrid](#hybrid), [tokenize](#tokenize), [tversion](#tversion)
   - [Documents (0.6.0)](#documents-060): [refresh_docs](#refresh_docs), [drop_docs](#drop_docs), [_mget, fetch and _doc](#vfts_broker-_mget-fetch-and-_doc), [--docs store, direct, input](#vfts_broker---docs-store-direct-input), [vfts_cli terms](#vfts_cli-terms)
   - [Query syntax](#query-syntax), [Filter syntax](#filter-syntax)
   - [Search patterns](#search-patterns), [Semantic search](#semantic-search)
 - Understand: [What it does](#what-it-does) · [Languages](#languages) · [No rebuild after loads, updates or upgrades](#no-rebuild-after-new-loads-updates-or-upgrades) · [How it was tested](#how-it-was-tested)
-- Measure: [Performance](#performance) · [Run the benchmark yourself](#run-the-benchmark-yourself)
+- Measure: [Performance](#performance) ([less memory than the index](#less-memory-than-the-index-070)) · [Run the benchmark yourself](#run-the-benchmark-yourself) ([httpload](#httpload))
 - More: [FAQ](#faq) · [Changes](#changes) · [Restrictions and future work](#restrictions-and-future-work) · [Files](#files) · [License](#license) · [Disclaimer](#disclaimer)
 
-## Improvements in 0.5.0: an index that looks after itself
+## Improvements in 0.7.0: less memory, and an index split across nodes
 
-vfts 0.5.0 makes an index behave like part of its table: it needs nothing from the people who
-write to the table, follows the table's grants, repairs its nodes, can refresh itself on a schedule
-when you ask for one, survives reboots and backups, and leaves nothing behind when it goes. Every
-change below was tested on one node (Ubuntu) and on the 5-node Eon cluster (3 + 2 nodes, fenced),
-and is described in the reference entries it changes. To upgrade: [Upgrade vfts](#upgrade-vfts);
-what to do afterwards: [Changes](#changes).
+- **Less memory.** A node needs in memory only the part of the index its searches touch. vfts 0.7.0
+  searches MS MARCO at full speed with a quarter of its node cache in memory, and Enron with a
+  tenth. Nothing to set: it is how the node cache is read now.
+- **An index split across nodes.** New option `vfts_broker --split` (in SQL: the parameter
+  `split_nodes`). Each node of a subcluster searches its own share of the segments, so an index
+  larger than one node's memory is served from the memory of all of them. The answers, scores
+  included, are those of the unsplit index.
+- **httpload** `--seconds` and `--trace`, for load tests of a fixed time and per-request timelines.
 
-| Area | Before (0.4.1) | Now (0.5.0) |
-|---|---|---|
-| What the table needs | a `ver` column set on every write, and a journal row for every delete and for every update that kept `ver` | a unique doc_id: changes are found by Vertica's row epoch ([Prepare a table](#prepare-a-table)) |
-| An `UPDATE` that sets no version column | never found | searchable at once through `<index>_live` |
-| `DELETE`, `DROP_PARTITIONS`, `MOVE_PARTITIONS_TO_TABLE`, `TRUNCATE` without a journal row | the rows stayed searchable until a rebuild | gone at the next refresh, found by a count check ([refresh_index](#refresh_index)) |
-| Rows moved, swapped or copied in by partition functions, a restore | not seen (their version was older) | searchable at once through `<index>_live` |
-| Who may search | whoever had `SELECT` on the views, also after losing `SELECT` on the table | whoever may read the source table; a `REVOKE` counts at the next refresh or `check_access`, and old tokens stop working ([Access policies](#access-policies)) |
-| Refresh | `CALL vfts.refresh_index`, from a scheduler of yours | the same by default; or one option, `refresh_every=1`, makes a Vertica schedule and trigger that refresh and repair the index every minute ([alter_index](#alter_index), [maintain](#maintain)). Off unless you ask for it: nothing is scheduled in your database without a request |
-| Node caches after a reboot | lost (`/tmp/vfts`): every search failed until `load_all` | kept (`<catalog>/vfts` on each node) |
-| A node that was down during a refresh | refused to answer until `load_all` | repaired by the next refresh; `load_all` writes only what is missing |
-| `drop_index`, a dropped source table | caches left on other subclusters; the index of a dropped table stayed | `drop_index` works from anywhere and twice; [cleanup](#cleanup) removes the rest |
-| Backup and restore of the source schema | the index answered with rows the restore took away | one refresh makes it equal to the restored table; [export_index](#export_index) / [import_index](#import_index) keep the index with the table |
-| Case | always case folded | option `case=sensitive` ([create_index](#create_index)) |
-| Merge into one segment | one thread | in parallel, the same bytes (MS MARCO, outside Vertica: 68.7 s on one thread, 25.4 s on 11) |
-| Joining every match with a large table | the plain join could put the whole table in the hash table | the `IN` and `SYNTACTIC_JOIN` forms ([tmatch](#tmatch)): 1.0 s instead of 2.7 s on Enron |
+The answers do not change, and the index format neither (no rebuild). To upgrade:
+[Upgrade vfts](#upgrade-vfts).
 
-What it costs, measured on a copy of MS MARCO (8,841,823 passages, one segment, one node): a
-refresh that finds nothing 0.31 to 0.33 s; a refresh after deleting 1% of the rows (88,419, no
-journal) 4.8 s, after updating 1% 5.6 s. The live view's filter on the row epoch skips every
-storage container older than the last refresh (1.4 ms on the 8.8 million rows when nothing is
-newer). Searches run the same engine code as in 0.4.1 (an index without `case=sensitive` analyzes
-and stems exactly as before, and a merge on several threads writes the same bytes as one thread),
-so the published search timings stay those of 0.4.1.
+| | vfts 0.6.0 | vfts 0.7.0 |
+|---|---:|---:|
+| MS MARCO, 32 clients, a quarter of the node cache in memory (697 of 2,787 MB) | 830 q/s | **3,518 q/s** |
+| MS MARCO, a tenth in memory (279 MB) | 86 q/s | **883 q/s** |
+| Enron, a tenth in memory (60 of 599 MB) | 10 q/s | **7,257 q/s** |
+| Memory held while searching, no limit (Enron, MS MARCO) | 241 MB, 1,299 MB | **50 MB, 685 MB** |
+| No memory limit (Enron, MS MARCO) | 7,071, 3,354 q/s | **7,610, 3,494 q/s** |
 
-What stays the same: a deleted row is found until the next refresh (at most `refresh_every`
-minutes with a schedule) unless a journal row hides it at once; on Eon, a statement reaches only
-its own subcluster, so subclusters other than the one a refresh runs on need `maintain` from a
-session on them ([Several nodes, Eon and subclusters](#several-nodes-eon-and-subclusters)).
+| A split index (vfts 0.7.0, Eon, nodes of 2 cores and 15 GB) | one node | split over 3 nodes |
+|---|---:|---:|
+| 300,000 MS MARCO passages (in memory everywhere), 8 clients | 354 q/s | **821 q/s** |
+| MS MARCO 8 times (70.7 million passages, 23.8 GB node cache, about 12.5 GB of memory per node), 6 clients | 0.22 q/s, 12.5 GB in memory | **0.25 q/s, 9.5 GB in memory per node** (replicated on 3 nodes: 0.49 q/s, 12.0 to 12.5 GB each) |
 
-**Bug fixes** (all of them in 0.4.1 too, unless noted):
+![A split index on 3 Eon nodes](bench/results/charts/eon_split.svg)
 
-- **Access.** A user who lost `SELECT` on the source table could still search it through the
-  index's views, which kept their own grants. Now the views' grants follow the table's, and a
-  `REVOKE` also makes the old tokens stop working ([Access policies](#access-policies)).
-- **Changes that were never seen.** An `UPDATE` that set no version column, rows that arrived by
-  `MOVE_PARTITIONS_TO_TABLE`, `SWAP_PARTITIONS_BETWEEN_TABLES` or `COPY_PARTITIONS_TO_TABLE`, and
-  a restore were not found; rows removed by `DROP_PARTITIONS`, `MOVE_PARTITIONS_TO_TABLE`,
-  `TRUNCATE` or a `DELETE` without a journal row stayed searchable until a rebuild, also after a
-  restore took them away. All are found now ([Prepare a table](#prepare-a-table)).
-- **A merge failed on a cluster** when every document of its segments had been deleted (after a
-  `TRUNCATE`, for example): it made an empty segment, which the other nodes could not load. Such a
-  merge now only retires its inputs.
-- **Lost notices.** `CALL vfts.create_index(index, table)` (without options) and
-  `CALL vfts.merge(index)` (without a segment count) printed none of their notices, because a
-  procedure called by another procedure cannot send notices to the client; both forms now print
-  their own.
-- **Caches lost at a reboot.** On systems where `/tmp` is a memory file system, every search
-  failed after a reboot until `load_all`; the caches now live in the catalog directory.
-- `scripts/demo.sh` ended with exit status 1, although every step had run.
-- Found and fixed during the 0.5.0 work (never released): after the library was replaced while
-  the database ran (`./install.sh` a second time without a restart), the default cache directory
-  was read as empty and every function refused to run; a second index with the same
-  `refresh_every` could not get a trigger; an install failed while a refresh trigger existed.
+Each Eon run recorded a per-second sampler on every node; it does not slow the runs (with the
+index in memory: 1,023 and 983 searches per second without it, 1,377 with it).
+
+On the large index every configuration is limited by the cluster's disks (about 130 random reads
+per second per node): three replicated nodes have three times the reads of one, while each node of
+a split index also reads every segment's dictionary. There a split gives the memory back (a third
+less per node) more than speed; with the index in memory it gives speed (2.3 times one node).
+
+![Enron, less memory than the index](bench/results/charts/memlimit_enron.svg)
+
+![MS MARCO, less memory than the index](bench/results/charts/memlimit_msmarco.svg)
+
+How it was measured and every number: [Less memory than the index](#less-memory-than-the-index-070);
+the split: [A split index](#a-split-index-split_nodes-and-vfts_broker---split).
 
 ## Quick start
 
@@ -407,6 +388,10 @@ refresh, or at once with `CALL vfts.load_all('docs');`, which writes only what i
   Vertica's scheduler runs it (the primary one in the tests), so it does not replace this. Without
   it, a node of that subcluster refuses to answer after a refresh elsewhere, with what to do
   (`run CALL vfts.load_all('docs')`).
+- **An index larger than a node's memory** (0.7.0): split it over the nodes of a subcluster, so
+  that each node searches, and keeps in memory, only its own share of the segments
+  (`vfts_broker --split`, or the parameter `split_nodes`: [A split index](#a-split-index-split_nodes-and-vfts_broker---split)).
+  Nothing to set up: every node already has every segment.
 
 #### New nodes and new subclusters
 
@@ -956,6 +941,11 @@ journal row is seen then; [Prepare a table](#prepare-a-table)):
     SELECT DROP_PARTITIONS('app.docs', '2024-01-01', '2024-12-31');     -- on a partitioned table: no journal needed
     COMMIT;
     CALL vfts.refresh_index('notes');
+
+Measured on a copy of MS MARCO (8,841,823 passages, one segment, one node): a refresh that finds
+nothing 0.31 to 0.33 s; after deleting 1% of the rows (88,419, no journal) 4.8 s; after updating 1%
+5.6 s. The live view skips every storage container older than the last refresh (1.4 ms on the 8.8
+million rows when nothing is newer).
 
 #### merge
 
@@ -1691,6 +1681,7 @@ or to filter, group and aggregate with SQL.
 | threads | 0 | threads for this query (0: one per core). A large segment is cut into slices of documents, so one query can use every core; while many queries run, each gets its share |
 | cache_dir | `<catalog>/vfts` | node cache directory (or the session parameter) |
 | tail_warn | 10000 | a warning in the server log (`vertica.log` and the Data Collector table `dc_errors`; Vertica does not pass a function's warnings to the client) when the live tail has more rows than this (every search analyzes them all); `0`: never |
+| split_nodes | | 0.7.0: a split index, the nodes that share its segments (comma-separated node names); this node searches only the segments it owns. Called on every node with `OVER (PARTITION NODES)`: [A split index](#a-split-index-split_nodes-and-vfts_broker---split) |
 
 Session defaults (any parameter except index and query): `ALTER SESSION SET UDPARAMETER vfts_mode = 'exact';`
 (any user; the name with the prefix `vfts_`), or `ALTER SESSION SET UDPARAMETER FOR vfts.vfts mode = 'exact';`
@@ -1963,6 +1954,7 @@ The broker:
                             [--param "name=value" ...] [--mode sql | serve]
                             sql:   [--sessions n] [--max-batch n]
                             serve: [--channels n] [--workers n] [--socket path]
+                                   [--split address:port]
 
     POST /index/_search   {"query": "...", ["filter": "...",] ["k": n]}
                           -> {"hits": [{"id": doc_id, "score": score}, ...]}
@@ -1991,6 +1983,7 @@ The broker's options, and the parameters of `tserve` (`*` is the snap view's col
 | `--param` | | a default parameter of every search, for example `--param "mode='stem'"` |
 | `--workers` | 0 | `serve`: the `workers` of each `tserve` statement (0: one per core) |
 | `--socket` | /tmp/vfts_broker.\<port\>.sock | `serve`: the Unix socket the statements connect to |
+| `--split` | | `serve`, 0.7.0: a split index; the TCP address (numeric) of this node where the `tserve` parts of all the nodes connect: [A split index](#a-split-index-split_nodes-and-vfts_broker---split) |
 | workers | one per core | `tserve`: search threads; each search uses one; a count uses its fair share of the cores (all of them when it runs alone, about one each under load) unless `threads` is given |
 | request_cache | true | `tserve`: the answers of counts are kept while the statement runs and a repeated count is answered from memory, as Elasticsearch's shard request cache does; searches with hits are never kept. A kept answer names the attribute files it read, so a `refresh_attribute` while the statement runs is seen at once |
 
@@ -2037,6 +2030,160 @@ curl -s -XPOST localhost:9399/notes/_count -d '{"query": "contract*", "by": "own
 With a user's own credentials (HTTP Basic):
 
     curl -XPOST localhost:9300/enron/_search -u alice:secret -d '{"query": "fraud AND (audit OR sec)"}'
+
+#### A split index: split_nodes and vfts_broker --split
+
+New in 0.7.0. Every node of a cluster holds every segment of an index and, by default, searches
+all of them: a second node adds speed, not room. When an index is larger than what a node can keep
+in memory, split it: each node of the subcluster searches only the segments it owns, and the
+answers of the nodes are merged. Each segment has one owner, the same on every node: the largest
+segments first, each to the node with the fewest bytes so far (ties: the lower segment id, the node
+first in name order). A node still reads the dictionary of every segment, so the statistics
+(document frequencies, number of documents, average length, the terms a pattern expands to) are
+those of the whole index, and the merged top k equals the top k of the unsplit index, scores
+included, bit for bit. Nothing is stored differently: the split is a parameter of the search, and
+the same index can be searched split and unsplit.
+
+**Syntax**
+
+Through the broker, for many clients (`--mode serve`):
+
+    build/tools/vfts_broker --port port --schema schema --mode serve --split address:port [options]
+
+In SQL: the function runs on every node (`OVER (PARTITION NODES)`), each node needs the view's
+rows (a broadcast join with the one row per node of `vfts.tnode`), and the outer query merges:
+
+    SELECT doc_id, score
+    FROM (SELECT vfts.tsearch ( r.* USING PARAMETERS index='index', query='query', k=n,
+                                split_nodes='node,node,...' [, parameter=value [,...] ] ) OVER (PARTITION NODES)
+          FROM (SELECT /*+SYNTACTIC_JOIN*/ s.* FROM schema.index_snap s
+                CROSS JOIN /*+DISTRIB(B,L)*/ (SELECT vfts.tnode(k) OVER (PARTITION NODES) FROM vfts.probe) p) r) x
+    ORDER BY score DESC, doc_id
+    LIMIT n;
+
+`vfts.tcount` the same way, with `SUM(count)` outside; `vfts.tmatch` returns every node's
+matches. The node names, in any order:
+
+    SELECT node_name FROM (SELECT vfts.tnode(k) OVER (PARTITION NODES) FROM vfts.probe) n ORDER BY 1;
+
+**Parameters**
+
+| Option or parameter | Default | Meaning |
+|---|---|---|
+| split_nodes | | `tsearch`, `tcount`, `tmatch`, `tserve`: the nodes that share the index, comma-separated node names: all the nodes of the session's subcluster, the same list on every node. A node that is not in the list refuses |
+| endpoint | | `tserve`: for a split index `tcp:<address>:<port>`, the broker's numeric address (no name lookup) and a port from 1024 to 65535; refused without `split_nodes` |
+| `--split` | | the broker: also listen on this numeric address and port of its own node, for the `tserve` parts of all the nodes. At the start of each `tserve` statement the broker reads the nodes of its session's subcluster and passes them as `split_nodes`; every request goes to all the parts, and their answers are merged (hits: by score, then doc_id, the best k; counts: added up). Needs `--mode serve`, not with `--docs input` or `direct` |
+
+**Returns**
+
+Each node returns the best k of its own segments (`tsearch`), its count (`tcount`) or its matches
+(`tmatch`), with the columns of the unsplit function. `ORDER BY score DESC, doc_id LIMIT k` over
+them is the top k of the whole index, in the order of an unsplit search. The broker answers with
+the same JSON as unsplit.
+
+**Privileges**
+
+As [tsearch](#tsearch) and [tserve](#tserve-and-vfts_broker-many-clients). Each part of a `tserve`
+statement presents the statement's one-time token on the TCP connection, as on the Unix socket;
+the broker accepts each token as many times as there are nodes, and closes every connection
+without a token it expects. The connection between the nodes
+is not encrypted: keep the `--split` port on the cluster's own network (a firewall that lets in
+only the database's nodes).
+
+**Restrictions**
+
+- The broker serves `_search` (without `"fetch"`) and `_count` (without `"by"`) of a split index;
+  `_count` with `"by"`, `_mget` and `"fetch"` answer `400` with `not served for a split index in
+  this version`. In SQL, `tcount ... by=` returns each node's buckets, to be added up by value
+  (not tested on a cluster yet).
+- Every node of the list must be up. A part that ends ends the whole `tserve` statement, and the
+  broker starts a new one (which reads the subcluster's nodes again).
+- The live tail (rows newer than the last refresh) is searched by the first node in name order,
+  and counts for the statistics on every node.
+- Owners follow the segments: after a refresh or a merge, a new `tserve` statement (or SQL search)
+  computes them from the new generation.
+- Every node keeps every segment file in its node cache on disk. A split saves memory, not disk.
+- Tested on an Eon subcluster of 3 nodes (fenced): `tsearch`, `tcount` and the broker equal to the
+  unsplit index on every query tried. Enterprise with several nodes was not available for testing.
+
+**Examples**
+
+*Example state:* six notes in two segments (note 6 from [refresh_index](#refresh_index), before
+[merge](#merge)), on a subcluster of three nodes.
+
+The nodes of the subcluster, and the index's two segments (on three nodes, one node owns none):
+
+```sql
+-- split_nodes: the nodes that share the index (all of this subcluster), and the segments
+SELECT node_name FROM (SELECT vfts.tnode(k) OVER(PARTITION NODES) FROM vfts.probe) n ORDER BY 1;
+       node_name     
+   ------------------
+    v_eondb_node0001
+    v_eondb_node0002
+    v_eondb_node0003
+   (3 rows)
+SELECT s.gen, s.n_segments, s.n_docs FROM vfts.index_stats s JOIN vfts.indexes i USING (index_id)
+WHERE i.index_name = 'notes' ORDER BY s.gen DESC LIMIT 1;
+    gen | n_segments | n_docs 
+   -----+------------+--------
+      2 |          2 |      6
+   (1 row)
+
+
+-- tsearch on a split index: every node searches its own segments; merged, the top k of the whole index
+SELECT doc_id, score FROM (SELECT vfts.tsearch(* USING PARAMETERS index='notes', query='contract* OR cap', k=3) OVER() FROM ex.notes_snap) r
+ORDER BY score DESC, doc_id;
+    doc_id |      score       
+   --------+------------------
+         6 | 1.76259648799896
+         1 |                1
+         2 |                1
+   (3 rows)
+SELECT doc_id, score FROM (SELECT vfts.tsearch(r.* USING PARAMETERS index='notes', query='contract* OR cap', k=3, split_nodes='v_eondb_node0001,v_eondb_node0002,v_eondb_node0003') OVER(PARTITION NODES)
+FROM (SELECT /*+SYNTACTIC_JOIN*/ s.* FROM ex.notes_snap s CROSS JOIN /*+DISTRIB(B,L)*/ (SELECT vfts.tnode(k) OVER(PARTITION NODES) FROM vfts.probe) p) r) x
+ORDER BY score DESC, doc_id LIMIT 3;
+    doc_id |      score       
+   --------+------------------
+         6 | 1.76259648799896
+         1 |                1
+         2 |                1
+   (3 rows)
+
+
+-- tcount on a split index: the counts of the nodes add up
+SELECT SUM(count) AS count FROM (SELECT vfts.tcount(r.* USING PARAMETERS index='notes', query='contract*', split_nodes='v_eondb_node0001,v_eondb_node0002,v_eondb_node0003') OVER(PARTITION NODES)
+FROM (SELECT /*+SYNTACTIC_JOIN*/ s.* FROM ex.notes_snap s CROSS JOIN /*+DISTRIB(B,L)*/ (SELECT vfts.tnode(k) OVER(PARTITION NODES) FROM vfts.probe) p) r) x;
+    count 
+   -------
+        4
+   (1 row)
+
+
+-- split_nodes without this node: refused
+SELECT COUNT(*) FROM (SELECT vfts.tsearch(r.* USING PARAMETERS index='notes', query='contract*', split_nodes='v_no_such_node') OVER(PARTITION NODES)
+FROM (SELECT /*+SYNTACTIC_JOIN*/ s.* FROM ex.notes_snap s CROSS JOIN /*+DISTRIB(B,L)*/ (SELECT vfts.tnode(k) OVER(PARTITION NODES) FROM vfts.probe) p) r) x;
+   ERROR 3399:  Failure in UDx RPC call InvokeProcessPartition(): Error calling processPartition() in User Defined Object [tsearch] at [src/udx/tsearch.cpp:36], error code: 0, message: tsearch: split: this node (v_eondb_node0001) is not among the nodes of the split
+
+```
+
+The split search returns the unsplit top 3, the same documents with the same scores: each node
+searched only its own segment, with the statistics of the whole index. The counts of the nodes add
+up to the index's count (4). A list without this node is refused.
+
+Through the broker, the same answers over HTTP; a count by an attribute is refused in this version:
+
+```
+ADDR=$(vsql -X -A -t -c "SELECT node_address FROM v_catalog.nodes WHERE node_name = (SELECT node_name FROM v_monitor.current_session)")
+build/tools/vfts_broker --port 9399 --schema ex --mode serve --split $ADDR:9401 &
+curl -s -XPOST localhost:9399/notes/_search -d '{"query": "contract* OR cap", "k": 3}'
+   {"hits": [{"id": 6, "score": 1.76259649}, {"id": 1, "score": 1}, {"id": 2, "score": 1}]}
+curl -s -XPOST localhost:9399/notes/_count -d '{"query": "contract*"}'
+   {"count": 4}
+curl -s -XPOST localhost:9399/notes/_count -d '{"query": "contract*", "by": "owner"}'
+   {"error": "not served for a split index in this version (counts by a value, gets, fetch)"}
+```
+
+Measured: [Improvements in 0.7.0](#improvements-in-070-less-memory-and-an-index-split-across-nodes).
 
 #### tsnippet
 
@@ -2287,7 +2434,7 @@ compiler and flags, the ICU version, and the Snowball stemmers linked in.
 SELECT version, build, icu FROM (SELECT vfts.tversion() OVER()) v;
     version |                       build                        | icu  
    ---------+----------------------------------------------------+------
-    0.5.0   | -O3 -ffp-contract=off -std=c++17 x86_64 g++-15.2.0 | 79.1
+    0.7.0   | -O3 -ffp-contract=off -std=c++17 x86_64 g++-15.2.0 | 79.1
    (1 row)
 ```
 
@@ -2834,8 +2981,7 @@ need a rebuild. Not tested yet: vfts was tested on Vertica 26.3.0-2 only.
 **vfts upgrades** (`git pull && ./install.sh`: [Upgrade vfts](#upgrade-vfts)) keep the index too, unless a version changes
 the analyzer (how words are found, normalized and stemmed, for example a new Snowball release) or
 the file format. Such a version says so under [Changes](#changes), and
-the index is built again, so that old and new rows are analyzed the same way. 0.3.0 is one: it
-renamed vtext to vfts. 0.3.1 is one for text with typographic quote characters.
+the index is built again, so that old and new rows are analyzed the same way.
 BM25 statistics (number of documents, average length, document frequencies) are computed over all
 segments, the live tail and all nodes, minus tombstones: scores do not depend on how rows are split
 into segments or nodes.
@@ -2863,7 +3009,10 @@ into segments or nodes.
   copied token refused after `check_access`, with a row access policy every user's ids, ranks and
   scores equal to an index of the rows that user sees (snap, live tail, after refresh and merge),
   views with a hidden id left out or replayed by another user refused, a column mask refused,
-  internal functions refused to users.
+  internal functions refused to users. A split index (`tests/sql/test_split.sh`, on 2 nodes or more): the merged
+  answers of the nodes equal the unsplit index's (top k with scores, every match, counts) on both
+  views, with deleted and updated documents and a live tail, and a split broker answers as a plain
+  one.
 - **Systems**: Vertica 26.3.0-2 Enterprise (single node, Ubuntu 26.04, g++ 15.2, unfenced and
   fenced) and Vertica 26.3.0-2 Eon (5 nodes: a primary subcluster of 3 and a secondary of 2, RHEL
   8.10, g++ 8.5, fenced and unfenced). The same corpus and queries give identical ids, ranks and
@@ -2926,6 +3075,10 @@ tables: [bench/results/summary.md](bench/results/summary.md)), and one script ru
 - **Access policies**: a row access policy of the source table applies to every search, with the
   scores of an index of the rows the user sees; it costs a join per statement (Enron: 86 to 320 ms
   instead of 2 ms; `tserve` once per statement) ([Access policies: cost](#access-policies-cost)).
+- **Less memory than the index** (vfts 0.7.0, measured in the benchmark against MongoDB): full
+  speed with a quarter of MS MARCO's node cache in memory (3,518 searches per second, 32 clients)
+  and a tenth of Enron's (7,257); with a tenth of MS MARCO's, 883. vfts 0.6.0 fell to 830 and 86,
+  and to 10 on Enron ([Less memory than the index](#less-memory-than-the-index-070)).
 - **New rows**: searchable in vfts at once, without a refresh (the live tail); a refresh of 1% of
   MS MARCO (88,418 rows) takes 3.1 s against 8.6 s and 8.1 s. But a live tail that large is slow to
   search (2.0 s for one query): refresh often, so that the tail stays small.
@@ -2991,9 +3144,8 @@ the mean (and the 99th percentile), median of the 3 rounds.
 `tserve` runs every search on one thread (the right choice for many clients); `tsearch` cuts a
 large segment into slices for all cores, which gives it the lowest 99th percentile of all.
 
-The first run of the benchmark (vsql as the client, one statement per query, live and snap views,
-before the engine changes that made phrases and patterns faster) is in
-[bench/results/summary.md](bench/results/summary.md) with every query's time.
+Every query's time, through vsql (one statement per query, live and snap views):
+[bench/results/summary.md](bench/results/summary.md).
 
 ### Search next to other data (attributes)
 
@@ -3154,9 +3306,7 @@ Postings get smaller everywhere, but the queries of MS MARCO and of the Wikipedi
 fast or faster in the collection's own order. A likely reason (not measured further): MS MARCO
 stores the passages grouped by the search they were collected for, and the Wikipedia dumps start
 with the oldest, most linked articles; in both orders the best documents of a query come early
-and the threshold of the top 10 rises sooner. Searching the windows with the highest bounds first
-was tried and made both orders slower (computing the bounds cost more than it saved). The
-benchmark indexes MS MARCO and the Wikipedias with `reorder=false`; measure your own data with
+and the threshold of the top 10 rises sooner. The benchmark indexes MS MARCO and the Wikipedias with `reorder=false`; measure your own data with
 `bench/plan_c/reorder_ab.sh` (it works on copies of the node cache) before you choose.
 
 ### Access policies: cost
@@ -3174,6 +3324,50 @@ With a row access policy each statement compares the index's documents with the 
 sees (one join over all doc_ids) and computes a digest of the hidden ones (one MD5 each, in SQL;
 the search function's own part is 37 ms of the 320). `tserve` pays it once per statement, not per
 search. For large tables with row policies and many small searches, `tserve` is the way.
+
+### Less memory than the index (0.7.0)
+
+How fast does vfts search when a node's memory is smaller than its index? Measured in the
+benchmark against MongoDB ([vertica-vs-mongodb](https://github.com/mogomo/vertica-vs-mongodb),
+"When the index does not fit in memory"; same machine as above, vfts unfenced, the snap view).
+Vertica ran in its own Linux cgroup without swap, its file cache held to a budget: 100%, 50%, 25%
+and 10% of the collection's node cache (Enron 599 MB, MS MARCO 2,787 MB), against the unlimited
+run. Every level starts cold (file cache emptied, Vertica just started). The queries are those of
+[Throughput](#throughput-32-clients-queries-per-second) (MS MARCO as plain text, Enron's 40
+syntax queries) through `tserve` and `vfts_broker`; 32 clients and one client, one warm-up run and
+3 measured runs. Held: the mean file cache during the 32-client run; read: MB read from disk
+during it. Every run without a failed request and without a disk I/O timeout.
+
+![Enron, less memory than the index](bench/results/charts/memlimit_enron.svg)
+
+![MS MARCO, less memory than the index](bench/results/charts/memlimit_msmarco.svg)
+
+Enron:
+
+| Budget | 0.6.0, 32 clients (q/s) | 0.7.0, 32 clients (q/s) | 0.6.0, 1 client (ms) | 0.7.0, 1 client (ms) | 0.6.0 held / read (MB) | 0.7.0 held / read (MB) |
+|---|---:|---:|---:|---:|---:|---:|
+| unlimited | 7,071 | **7,610** | 1.71 | **1.65** | 241 / 245 | **50 / 50** |
+| 100% (599 MB) | 6,939 | **7,397** | 1.75 | **1.61** | 210 / 230 | **33 / 35** |
+| 50% (300 MB) | 6,912 | **7,267** | 1.74 | **1.62** | 208 / 230 | **33 / 36** |
+| 25% (150 MB) | 6,931 | **7,242** | 1.70 | 1.70 | 134 / 771 | **33 / 36** |
+| 10% (60 MB) | 10 | **7,257** | 9.31 | **1.56** | 60 / 2,635,766 | **33 / 35** |
+
+MS MARCO:
+
+| Budget | 0.6.0, 32 clients (q/s) | 0.7.0, 32 clients (q/s) | 0.6.0, 1 client (ms) | 0.7.0, 1 client (ms) | 0.6.0 held / read (MB) | 0.7.0 held / read (MB) |
+|---|---:|---:|---:|---:|---:|---:|
+| unlimited | 3,354 | **3,494** | 2.99 | **2.96** | 1,299 / 1,338 | **685 / 710** |
+| 100% (2,787 MB) | 3,552 | **3,599** | 3.12 | **2.97** | 1,220 / 1,321 | **625 / 695** |
+| 50% (1,394 MB) | 3,553 | **3,588** | 3.03 | **2.99** | 1,219 / 1,320 | **625 / 696** |
+| 25% (697 MB) | 830 | **3,518** | 4.13 | **3.12** | 690 / 43,452 | **627 / 833** |
+| 10% (279 MB) | 86 | **883** | 13.72 | **10.78** | 279 / 483,855 | **275 / 22,804** |
+
+- **What a node needs** is the part of the index its searches touch: with 0.7.0, 50 MB of Enron's
+  599 and about 690 MB of MS MARCO's 2,787. Below that (MS MARCO at 10%) the rest comes from disk.
+- **On a slow disk, after a restart**, read the node cache once in order:
+  `cat <cache_dir>/<index>/* > /dev/null`. A node whose index is larger than half its memory does
+  not read it ahead by itself, so its first searches would read their pages one at a time.
+- MongoDB Search in the same test: [vertica-vs-mongodb](https://github.com/mogomo/vertica-vs-mongodb).
 
 ### Same answers
 
@@ -3237,7 +3431,7 @@ by doc_id in vfts and by internal order in the engines.
   against 1.07 and 1.30.
 - **Proximity over OR groups** (`w/N`, `pre/N`): on Enron `california w/5 (energy OR power OR
   electricity)` 10.5 ms against 26.3 and 34.7 ms, `(stock OR shares) w/3 (sell OR sold OR selling)`
-  4.3 ms against 13.3 and 10.0 ms (first run, through vsql).
+  4.3 ms against 13.3 and 10.0 ms (through vsql).
 - **Search next to other data**: an attribute of every document added in 0.5 s (Enron) and 3.2 s
   (MS MARCO) against 231 to 956 s, 1% of it changed in 0.3 to 2.8 s against 2.7 to 12.1 s; and
   filtering and counting by it through `tserve` faster than both engines in every test but one
@@ -3245,7 +3439,7 @@ by doc_id in vfts and by internal order in the engines.
   off, MS MARCO 0.81 ms against 76 and 94 ms, Enron 1.06 against 2.22 and 2.29 ms.
 - **Batches** (all the questions known up front, every result stored): the 6,980 MS MARCO
   questions, top 10 each, 2.05 s against 2.28 and 2.40 s; their counts 0.53 s against 2.37 and
-  2.51 s; first runs after a restart 2.05 and 0.62 s against 3.40 to 3.84 and 3.25 to 3.32 s.
+  2.51 s; cold, after a restart, 2.05 and 0.62 s against 3.40 to 3.84 and 3.25 to 3.32 s.
 - **Size**: half to two thirds of the engines' store; the text is not copied.
 - **Freshness**: every committed row is searchable without a refresh; a refresh of 88,418 rows
   takes 3.1 s against about 8.5 s.
@@ -3255,8 +3449,7 @@ by doc_id in vfts and by internal order in the engines.
 ### Method
 
 - Machine: Intel Core Ultra 7 165H (22 logical cores), 61 GB RAM, NVMe disk, Ubuntu 26.04.1.
-  Vertica 26.3.0-2 Enterprise, one node; vfts 0.2.0 for the search tests (then named vtext; 0.3.0
-  changes only the name) and vfts 0.4.1 for search next to other data and batches, g++ 15.2, -O3, unfenced (fenced: 10.1 ms against 5.0 ms on MS MARCO, live view).
+  Vertica 26.3.0-2 Enterprise, one node; vfts 0.2.0 for the search tests and vfts 0.4.1 for search next to other data and batches, g++ 15.2, -O3, unfenced (fenced: 10.1 ms against 5.0 ms on MS MARCO, live view).
   Elasticsearch 9.5.6 and OpenSearch 3.10.0 from their tarballs, 16 GB heap, security off,
   1 shard, 0 replicas, force-merged into one segment. One engine runs at a time; the clients run
   on the same machine (127.0.0.1).
@@ -3284,7 +3477,7 @@ by doc_id in vfts and by internal order in the engines.
   the step. The broker, the load generator and the server share the machine's 22 logical cores, as
   the load generator and Elasticsearch or OpenSearch do. Raw results:
   `bench/results/throughput.jsonl`.
-- Earlier tables (summary.md, the first run): one warm-up run, then 3 measured runs; per query the
+- The per-query tables of summary.md (through vsql): one warm-up run, then 3 measured runs; per query the
   best of the 3. Client time is the whole round trip seen by the client (vsql `\timing`; HTTP);
   server time (Vertica's `query_requests`, the engines' `took`) is in the full tables. Every client
   connection sends one unmeasured request first.
@@ -3331,11 +3524,58 @@ The results are appended to `bench/results/*.jsonl`; `python3 -I bench/report.py
 `VFTS_REPEAT` changes the number of measured runs. Every step is capped in time, so a stalled
 download or engine never blocks the run.
 
+#### httpload
+
+The load generator of every throughput and latency number above (`make tools`): closed loop, C
+clients, each with one keep-alive connection and one request at a time, written in C++ so that the
+client is not what limits the server.
+
+**Syntax**
+
+    build/tools/httpload port requests_file [--clients C] [--warmup W] [--repeat R] [--host address]
+                         [--times FILE] [--trace FILE] [--seconds S]
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| port | (required) | the server's port (vfts_broker, Elasticsearch, OpenSearch) |
+| requests_file | (required) | one request per line: `<path><TAB><JSON body>`, sent as `POST` (`application/json`; for `_msearch` the body's lines are separated by the byte 0x1e and sent as `application/x-ndjson`) |
+| `--clients` | 32 | clients at once, one thread and one connection each |
+| `--warmup`, `--repeat` | 1, 3 | runs of the whole file: unmeasured, then measured |
+| `--host` | 127.0.0.1 | the server's address |
+| `--times` | | a file with the best time of each request over the measured runs (`<line><TAB><ms>`) |
+| `--trace` | | 0.7.0: a file with one line per request of every run, in the order they ended: `<end, ms since the Unix epoch><TAB><ms><TAB><run><TAB><client><TAB><HTTP status, 0 = no answer>`; for timelines (searches per second, latency over time). Kept in memory during the runs, written after the last |
+| `--seconds` | | 0.7.0: one run of S seconds instead of warm-up and repeated runs; the clients go round the requests until the time is up |
+
+**Returns**
+
+One JSON line: the requests sent, the clients, the failed requests, the client time in ms (mean,
+p50, p90, p99, max) and `qps_best`. In rounds: per request the best time over the measured runs,
+and the queries per second of the best run. With `--seconds`: every request's time, and the
+answered requests divided by the run's time.
+
+**Example**
+
+Two clients for 10 seconds against `vfts_broker` on a node of the Eon cluster (index: MS MARCO 8
+times, 70.7 million passages, larger than the node's memory; 10 questions, repeated), with a
+trace:
+
+```
+build/tools/httpload 9300 /tmp/t10.req --clients 2 --seconds 10 --trace /tmp/t.tsv
+   {"client": "httpload", "port": 9300, "requests": 277, "clients": 2, "errors": 0, "client_ms": {"mean": 72.333, "p50": 58.996, "p90": 133.023, "p99": 218.733, "max": 232.307}, "qps_best": 27.6}
+wc -l /tmp/t.tsv; head -3 /tmp/t.tsv
+   277 /tmp/t.tsv
+   1795979161675.2	15.675	0	0	200
+   1795979161690.9	31.259	0	1	200
+   1795979161750.9	75.701	0	0	200
+```
+
 ## FAQ
 
 **Why not Vertica's built-in text index?** It stores `(token, doc_id)` rows only: no ranking, no
 positions, no phrases, no fuzzy words, and its tokenizer keeps punctuation (`Holmes'`, `Holmes,` and
-`Holmes-style` are not `holmes`: an earlier test missed 5 of 37 Sherlock Holmes films that way).
+`Holmes-style` are not `holmes`).
 
 **Are the scores those of Elasticsearch and OpenSearch?** With equivalent analyzers, yes: the same
 BM25 (k1 1.2, b 0.75, Lucene's one-byte document lengths, float arithmetic) and the same
@@ -3377,8 +3617,13 @@ against 10.1 ms fenced, because the input rows and the results cross into a sepa
 Fenced protects the node from a crash in the library. Both are tested.
 
 **How much memory?** The node cache is memory-mapped: the operating system keeps the used parts in
-its file cache, shared by every query. A build needs about the size of the segments it writes; a
-search needs a few MB per query plus the live tail it analyzes.
+its file cache, shared by every query. Searches need the part of the index they touch, not all of
+it: with vfts 0.7.0, Enron searched at full speed with a tenth of its node cache in memory (60 of
+599 MB) and MS MARCO with a quarter (697 of 2,787 MB); without a limit they held 50 and 685 MB
+([Less memory than the index](#less-memory-than-the-index-070)). An index larger than one node's
+memory can be split over the nodes of a subcluster
+([A split index](#a-split-index-split_nodes-and-vfts_broker---split)). Besides that, a build needs
+about the size of the segments it writes, and a search a few MB plus the live tail it analyzes.
 
 **Does it work with a column other than `body`?** Yes: `create_index(..., 'text_col=content id_col=id')`.
 One text column per index; index several columns by concatenating them in a view or a table.
@@ -3390,6 +3635,26 @@ SQL (UNION ALL, `vfts.hybrid` with weights).
 
 What changed in each version, and what to do after the upgrade (newest first). Upgrade:
 `git pull && ./install.sh` ([Upgrade vfts](#upgrade-vfts)).
+
+**0.7.0.** Less memory, and an index split across nodes
+([Improvements in 0.7.0](#improvements-in-070-less-memory-and-an-index-split-across-nodes)), made from
+the memory tests of the benchmark against MongoDB:
+
+- **Less memory**: a node reads only the pages its searches use, in large reads, and reads the
+  node cache ahead when it opens it only if it fits in half of its free memory (cgroup limits
+  included). MS MARCO with a quarter of its node cache in memory: 3,518 searches per second
+  instead of 830.
+- **Split index**: new parameter `split_nodes` of `tsearch`, `tcount`, `tmatch` and `tserve` (each
+  node searches the segments it owns, the statistics stay the whole index's); `tserve` accepts
+  `endpoint='tcp:<address>:<port>'` for it; new option `vfts_broker --split <address>:<port>`
+  (`tserve` on every node of the subcluster, answers merged).
+- **httpload**: `--seconds S` (one run of S seconds) and `--trace FILE` (one line per request).
+- `scripts/examples.sh` on a database or subcluster of several nodes: the document store examples
+  are skipped (one node in this version), the split examples run.
+
+After the upgrade: nothing. Indexes are unchanged; a node with less memory than its index is
+faster at once. On a slow disk, read the node cache once in order after a restart
+([Less memory than the index](#less-memory-than-the-index-070)).
 
 **0.6.0.** Documents next to the index ([Documents](#documents-060)), made for a benchmark against
 MongoDB on its home ground ([vertica-vs-mongodb](https://github.com/mogomo/vertica-vs-mongodb)):
@@ -3543,6 +3808,13 @@ vtext with its own `./install.sh --uninstall --drop`, install vfts, and create t
   `load_all`) from a session on it after each refresh.
 - Tested on Vertica 26.3.0-2, single node Enterprise and 5-node Eon. Multi-node Enterprise
   was not available for testing.
+- **A split index** (0.7.0): the broker serves `_search` without `"fetch"` and `_count` without
+  `"by"`; every node of the subcluster must be up; the connection between the nodes is not
+  encrypted; every node still keeps every segment on disk
+  ([A split index](#a-split-index-split_nodes-and-vfts_broker---split)).
+- **After a restart, on a slow disk** (0.7.0): a node whose index is larger than half its
+  memory does not read the node cache ahead, so its first searches are slow. Read the cache once
+  in order: `cat <cache_dir>/<index>/* > /dev/null`.
 
 - **Document order.** Graph bisection at the merge (`reorder`, default on) can make queries slower
   on collections whose own order already serves their queries well (MS MARCO and the Arabic
@@ -3551,6 +3823,10 @@ vtext with its own `./install.sh --uninstall --drop`, install vfts, and create t
   with `bench/plan_c/reorder_ab.sh`; `reorder=false` keeps doc_id order.
 
 **Future work** (out of scope for this version):
+
+- A split index that also splits the disk (each node keeps only its own segments and the
+  dictionaries of the others), the document store split by owner (gets and fetches from a split
+  index), and counts by an attribute merged by the broker.
 
 - Storing a large merged segment in the index tables (70 s of the 164 s that MS MARCO's merge into
   one segment takes in Vertica): fewer, wider rows, or a load straight from the merging node.

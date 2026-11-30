@@ -3,11 +3,15 @@
 // client, so that the client is not what limits their queries per second.
 //
 //   httpload <port> <requests.ndjson> [--clients C] [--warmup W] [--repeat R] [--host 127.0.0.1]
-//            [--times FILE]
+//            [--times FILE] [--trace FILE] [--seconds S]
 //
 // requests.ndjson: one request per line, "<path>\t<json body>" (POST, application/json). For
 // _msearch the body's lines are separated by the byte 0x1e; they are sent as application/x-ndjson. Prints one JSON
 // line: q/s of the best run, client ms percentiles (best time per request over the runs), errors.
+// --trace FILE: one line per request of every run (warm-up runs too), for timelines (q/s per second, latency
+// over time): "<end, ms since the Unix epoch>\t<ms>\t<run>\t<client>\t<status, 0 = no answer>", in end order.
+// --seconds S: one run of S seconds instead of warm-up and repeated runs; the clients go round the requests
+// until the time is up; q/s = answered requests / S, client ms over every request.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -152,9 +156,14 @@ int main(int argc, char **argv)
     const int port = std::atoi(argv[1]);
     const std::string host = opt(argc, argv, "--host", "127.0.0.1");
     const int clients = std::atoi(opt(argc, argv, "--clients", "32"));
-    const int warmup = std::atoi(opt(argc, argv, "--warmup", "1"));
-    const int repeat = std::atoi(opt(argc, argv, "--repeat", "3"));
+    const double seconds = std::atof(opt(argc, argv, "--seconds", "0"));
+    const int warmup = seconds > 0 ? 0 : std::atoi(opt(argc, argv, "--warmup", "1"));
+    const int repeat = seconds > 0 ? 1 : std::atoi(opt(argc, argv, "--repeat", "3"));
     const char *times = opt(argc, argv, "--times", nullptr);
+    const char *trace = opt(argc, argv, "--trace", nullptr);
+    struct Ev { double end_ms, ms; int run, client, status; };
+    std::vector<std::vector<Ev>> evs(static_cast<std::size_t>(std::max(clients, 1)));
+    auto epoch_ms = [] { return std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count(); };
     std::vector<Req> reqs;
     {
         std::ifstream f(argv[2]);
@@ -190,10 +199,14 @@ int main(int argc, char **argv)
         std::vector<std::thread> th;
         for (int c = 0; c < clients; ++c)
             th.emplace_back([&, c] {
-                for (std::size_t i; (i = next++) < n;) {
+                const auto deadline = t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
+                for (std::size_t k = 0; seconds > 0 ? Clock::now() < deadline : (k = next++) < n;) {
+                    const std::size_t i = seconds > 0 ? next++ % std::max<std::size_t>(n, 1) : k;
                     const auto q0 = Clock::now();
                     const int st = conns[c]->send(reqs[i].wire);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - q0).count();
+                    if (trace || seconds > 0) evs[static_cast<std::size_t>(c)].push_back({epoch_ms(), ms, run, c, st});
+                    if (seconds > 0) { if (st < 200 || st >= 300) ++run_errors; continue; }
                     if (st < 200 || st >= 300) { ++run_errors; continue; }
                     if (measured && ms < best[i]) best[i] = ms;   // one writer per i in a run
                 }
@@ -201,22 +214,43 @@ int main(int argc, char **argv)
         for (auto &t : th) t.join();
         const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
         for (Conn *c : conns) delete c;
-        if (measured) { best_qps = std::max(best_qps, static_cast<double>(n) / secs); errors += run_errors.load(); }
+        if (seconds > 0) {
+            std::size_t done = 0;
+            for (auto &e : evs) for (const Ev &x : e) if (x.status >= 200 && x.status < 300) ++done;
+            best_qps = static_cast<double>(done) / secs;
+            errors += run_errors.load();
+        } else if (measured) { best_qps = std::max(best_qps, static_cast<double>(n) / secs); errors += run_errors.load(); }
     }
     if (times) {
         std::FILE *f = std::fopen(times, "w");
         for (std::size_t i = 0; i < n; ++i) if (best[i] < 1e17) std::fprintf(f, "%zu\t%.3f\n", i, best[i]);
         std::fclose(f);
     }
+    if (trace) {
+        std::vector<Ev> all;
+        for (auto &e : evs) all.insert(all.end(), e.begin(), e.end());
+        std::sort(all.begin(), all.end(), [](const Ev &a, const Ev &b) { return a.end_ms < b.end_ms; });
+        std::FILE *f = std::fopen(trace, "w");
+        if (f) {
+            for (const Ev &e : all) std::fprintf(f, "%.1f\t%.3f\t%d\t%d\t%d\n", e.end_ms, e.ms, e.run, e.client, e.status);
+            std::fclose(f);
+        }
+    }
     std::vector<double> v;
-    for (double b : best) if (b < 1e17) v.push_back(b);
+    std::size_t sent = n;
+    if (seconds > 0) {
+        sent = 0;
+        for (auto &e : evs) for (const Ev &x : e) { ++sent; if (x.status >= 200 && x.status < 300) v.push_back(x.ms); }
+    } else {
+        for (double b : best) if (b < 1e17) v.push_back(b);
+    }
     std::sort(v.begin(), v.end());
     double sum = 0;
     for (double x : v) sum += x;
     auto pct = [&](double p) { return v.empty() ? 0.0 : v[std::min(v.size() - 1, static_cast<std::size_t>(p * static_cast<double>(v.size())))]; };
     std::printf("{\"client\": \"httpload\", \"port\": %d, \"requests\": %zu, \"clients\": %d, \"errors\": %zu, "
                 "\"client_ms\": {\"mean\": %.3f, \"p50\": %.3f, \"p90\": %.3f, \"p99\": %.3f, \"max\": %.3f}, \"qps_best\": %.1f}\n",
-                port, n, clients, errors.load() / static_cast<std::size_t>(std::max(repeat, 1)), v.empty() ? 0 : sum / static_cast<double>(v.size()),
+                port, sent, clients, errors.load() / static_cast<std::size_t>(std::max(repeat, 1)), v.empty() ? 0 : sum / static_cast<double>(v.size()),
                 pct(0.5), pct(0.9), pct(0.99), v.empty() ? 0 : v.back(), best_qps);
     return 0;
 }

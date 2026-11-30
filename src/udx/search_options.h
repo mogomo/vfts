@@ -65,6 +65,9 @@ inline void add_search_parameters(Vertica::SizedColumnTypes &p)
     p.addVarchar(65000, "filter");
     p.addBool("filter_cache");
     p.addInt("tail_warn");
+    // a split index: the nodes that share its segments (comma-separated node names); this node
+    // searches only the segments it owns (vfts::split_owned), the statistics stay the index's
+    p.addVarchar(65000, "split_nodes");
 }
 
 // A filter over the index's attributes (parameter filter, attribute.h) and the attribute to count

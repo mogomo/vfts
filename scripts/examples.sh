@@ -148,6 +148,54 @@ SELECT 'snap', doc_id FROM (SELECT vfts.tsearch(* USING PARAMETERS index='notes'
 "CALL vfts.refresh_index('notes');" \
 "SELECT 'snap' AS view, doc_id FROM (SELECT vfts.tsearch(* USING PARAMETERS index='notes', query='cap') OVER() FROM ex.notes_snap) r;"
 
+# a split index (0.7.0), on a database or subcluster of more than one node: the index has two
+# segments here (before the merge below), each node searches the ones it owns
+NODES=$(q1 "SELECT COUNT(*) FROM (SELECT vfts.tnode(k) OVER(PARTITION NODES) FROM vfts.probe) n")
+if [ "$NODES" -gt 1 ] 2> /dev/null; then
+    NODELIST=$(q1 "SELECT node_name FROM (SELECT vfts.tnode(k) OVER(PARTITION NODES) FROM vfts.probe) n ORDER BY 1" | paste -sd, -)
+    BCAST="FROM (SELECT /*+SYNTACTIC_JOIN*/ s.* FROM ex.notes_snap s CROSS JOIN /*+DISTRIB(B,L)*/ (SELECT vfts.tnode(k) OVER(PARTITION NODES) FROM vfts.probe) p) r"
+    ex "split_nodes: the nodes that share the index (all of this subcluster), and the segments" \
+"SELECT node_name FROM (SELECT vfts.tnode(k) OVER(PARTITION NODES) FROM vfts.probe) n ORDER BY 1;" \
+"SELECT s.gen, s.n_segments, s.n_docs FROM vfts.index_stats s JOIN vfts.indexes i USING (index_id)
+WHERE i.index_name = 'notes' ORDER BY s.gen DESC LIMIT 1;"
+    ex "tsearch on a split index: every node searches its own segments; merged, the top k of the whole index" \
+"SELECT doc_id, score FROM (SELECT vfts.tsearch(* USING PARAMETERS index='notes', query='contract* OR cap', k=3) OVER() FROM ex.notes_snap) r
+ORDER BY score DESC, doc_id;" \
+"SELECT doc_id, score FROM (SELECT vfts.tsearch(r.* USING PARAMETERS index='notes', query='contract* OR cap', k=3, split_nodes='$NODELIST') OVER(PARTITION NODES)
+$BCAST) x
+ORDER BY score DESC, doc_id LIMIT 3;"
+    ex "tcount on a split index: the counts of the nodes add up" \
+"SELECT SUM(count) AS count FROM (SELECT vfts.tcount(r.* USING PARAMETERS index='notes', query='contract*', split_nodes='$NODELIST') OVER(PARTITION NODES)
+$BCAST) x;"
+    echo; echo "-- split_nodes without this node: refused"
+    st="SELECT COUNT(*) FROM (SELECT vfts.tsearch(r.* USING PARAMETERS index='$I', query='contract*', split_nodes='v_no_such_node') OVER(PARTITION NODES)
+${BCAST//ex./$S.}) x;"
+    st=${st//notes_snap/${I}_snap}
+    echo "$st"
+    out=$(vsql -X -v ON_ERROR_STOP=1 -c "$st" 2>&1) && FAILS=$((FAILS + 1))     # it must fail, and say why
+    printf '%s\n' "$out" | grep -v '^$' | sed 's/^/   /; s/$/ [expected]/'      # install.sh: an expected refusal
+    case "$out" in *"not among the nodes"*) ;; *) FAILS=$((FAILS + 1)) ;; esac
+    if [ -x build/tools/vfts_broker ] && command -v curl > /dev/null; then
+        ADDR=$(q1 "SELECT node_address FROM v_catalog.nodes WHERE node_name = (SELECT node_name FROM v_monitor.current_session)")
+        echo; echo "-- vfts_broker --split: tserve on every node of the subcluster, connected to this node over TCP; answers merged"
+        echo "ADDR=\$(vsql -X -A -t -c \"SELECT node_address FROM v_catalog.nodes WHERE node_name = (SELECT node_name FROM v_monitor.current_session)\")"
+        echo "build/tools/vfts_broker --port 9399 --schema $S --mode serve --split \$ADDR:9401 &"
+        build/tools/vfts_broker --port 9399 --schema "$S" --mode serve --split "$ADDR:9401" > /dev/null 2>&1 &
+        bp=$!
+        sleep 1
+        for req in '_search|{"query": "contract* OR cap", "k": 3}|"hits"' '_count|{"query": "contract*"}|"count"' '_count|{"query": "contract*", "by": "owner"}|not served'; do
+            path=${req%%|*}; rest=${req#*|}; body=${rest%%|*}; want=${rest#*|}
+            echo "curl -s -XPOST localhost:9399/$I/$path -d '$body'"
+            r=$(curl -s -m 60 -XPOST "localhost:9399/$I/$path" -d "$body")
+            echo "   $r"
+            case "$r" in *"$want"*) ;; *) FAILS=$((FAILS + 1)) ;; esac
+        done
+        kill $bp 2> /dev/null; wait $bp 2> /dev/null
+    fi
+else
+    echo; echo "-- split_nodes and vfts_broker --split: skipped, a split index needs more than one node (this database or subcluster has ${NODES:-?})"
+fi
+
 ex "merge: the tiered policy (what refresh_index runs after each refresh)" "CALL vfts.merge('notes');"
 
 ex "merge into one segment" "CALL vfts.merge('notes', 1);" "CALL vfts.info('notes');" \
@@ -223,8 +271,16 @@ if [ -x build/tools/vfts_broker ] && command -v curl > /dev/null; then
     kill $bp 2> /dev/null; wait $bp 2> /dev/null
 fi
 
-ex "refresh_docs: a copy of every document's text in the node cache, for gets and searches with their documents" \
+# the document store needs a database (or subcluster) of one node in this version: on more nodes
+# the examples show documents through --docs input only, which needs no store (NODES: above)
+if [ "$NODES" = 1 ]; then
+    DOCS_MODES="store direct input"
+    ex "refresh_docs: a copy of every document's text in the node cache, for gets and searches with their documents" \
 "CALL vfts.refresh_docs('notes');"
+else
+    DOCS_MODES="input"
+    echo; echo "-- refresh_docs, drop_docs and --docs store | direct: skipped, the document store needs one node in this version (this one has $NODES)"
+fi
 
 if [ -x build/tools/vfts_broker ] && command -v curl > /dev/null; then
     cdir=$(q1 "SELECT REGEXP_REPLACE(storage_path, '/Catalog\$', '') FROM v_monitor.disk_storage WHERE storage_usage = 'CATALOG' LIMIT 1")/vfts
@@ -234,7 +290,7 @@ if [ -x build/tools/vfts_broker ] && command -v curl > /dev/null; then
         echo "   $r"
         case "$r" in *"$5"*) ;; *) FAILS=$((FAILS + 1)) ;; esac
     }
-    for docs in store direct input; do
+    for docs in $DOCS_MODES; do
         case $docs in
             store) what="the document store, through the tserve statement" ;;
             direct) what="the document store, read by the broker itself while the user's tserve statement runs" ;;
@@ -262,7 +318,7 @@ if [ -x build/tools/vfts_broker ] && command -v curl > /dev/null; then
     kill $bp 2> /dev/null; wait $bp 2> /dev/null
 fi
 
-ex "drop_docs: remove the document store" "CALL vfts.drop_docs('notes');"
+[ "$NODES" = 1 ] && ex "drop_docs: remove the document store" "CALL vfts.drop_docs('notes');"
 
 ex "drop_attribute" "CALL vfts.drop_attribute('notes', 'owner');" \
 "SELECT COUNT(*) AS attributes FROM vfts.attributes a JOIN vfts.indexes i USING (index_id) WHERE i.index_name = 'notes';"

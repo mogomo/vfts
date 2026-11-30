@@ -100,7 +100,67 @@ struct Mapping {
     ~Mapping() { if (p && n) ::munmap(p, n); }
 };
 
-std::shared_ptr<Mapping> map_file(const std::string &path)
+// Memory this process may still fill with file pages: the system's MemAvailable, and below its
+// cgroup's limit (v2 memory.max, v1 memory.limit_in_bytes) what the cgroup does not use yet.
+// A small file of the kernel (/proc, /sys: owned by root, so not read_small).
+bool read_kernel_file(const std::string &path, std::string &out)
+{
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[8192];
+    out.clear();
+    for (;;) {
+        const ssize_t r = ::read(fd, buf, sizeof buf);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0 || out.size() > 1 << 20) break;
+        out.append(buf, static_cast<std::size_t>(r));
+    }
+    ::close(fd);
+    return !out.empty();
+}
+
+std::uint64_t available_memory()
+{
+    auto read_u64 = [](const std::string &path, std::uint64_t &v) {
+        std::string b;
+        if (!read_kernel_file(path, b) || b[0] < '0' || b[0] > '9') return false;   // "max": no limit
+        v = std::strtoull(b.c_str(), nullptr, 10);
+        return true;
+    };
+    std::uint64_t avail = ~0ull;
+    std::string mi;
+    if (read_kernel_file("/proc/meminfo", mi)) {
+        const std::size_t at = mi.find("MemAvailable:");
+        if (at != std::string::npos) avail = std::strtoull(mi.c_str() + at + 13, nullptr, 10) * 1024;
+    }
+    std::string cg;
+    if (read_kernel_file("/proc/self/cgroup", cg)) {
+        std::size_t pos = 0;
+        while (pos < cg.size()) {
+            const std::size_t eol = std::min(cg.find('\n', pos), cg.size());
+            const std::string line = cg.substr(pos, eol - pos);
+            pos = eol + 1;
+            std::string limit_f, usage_f;
+            if (line.rfind("0::", 0) == 0) {
+                limit_f = "/sys/fs/cgroup" + line.substr(3) + "/memory.max";
+                usage_f = "/sys/fs/cgroup" + line.substr(3) + "/memory.current";
+            } else {
+                const std::size_t c1 = line.find(':'), c2 = line.find(':', c1 + 1);
+                if (c1 == std::string::npos || c2 == std::string::npos) continue;
+                const std::string ctl = line.substr(c1 + 1, c2 - c1 - 1);
+                if (ctl != "memory" && ctl.find("memory,") != 0 && ctl.find(",memory") == std::string::npos) continue;
+                limit_f = "/sys/fs/cgroup/memory" + line.substr(c2 + 1) + "/memory.limit_in_bytes";
+                usage_f = "/sys/fs/cgroup/memory" + line.substr(c2 + 1) + "/memory.usage_in_bytes";
+            }
+            std::uint64_t lim, use;
+            if (read_u64(limit_f, lim) && read_u64(usage_f, use) && lim < (1ull << 60)) avail = std::min(avail, lim > use ? lim - use : 0);
+        }
+    }
+    return avail;
+}
+
+// read_ahead: read the whole file ahead once (MADV_WILLNEED), for a node with the memory for it
+std::shared_ptr<Mapping> map_file(const std::string &path, bool read_ahead = true)
 {
     const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return nullptr;
@@ -113,7 +173,13 @@ std::shared_ptr<Mapping> map_file(const std::string &path)
     if (m->n) {
         m->p = ::mmap(nullptr, m->n, PROT_READ, MAP_SHARED, fd, 0);
         if (m->p == MAP_FAILED) { m->p = nullptr; const int e = errno; ::close(fd); errno = e; sys_fail("cannot map " + path); }
-        ::madvise(m->p, m->n, MADV_WILLNEED);
+        // Read the file ahead once when asked (a node with the memory for it has it in RAM before
+        // the first searches), then let a later miss read only its own page: a search reads a few
+        // blocks of a term's postings, and the kernel's read-around of a mapping (read_ahead_kb
+        // around every miss) filled a node cache smaller than the index with pages no search
+        // needed, pushing out the ones they did need.
+        if (read_ahead) ::madvise(m->p, m->n, MADV_WILLNEED);
+        ::madvise(m->p, m->n, MADV_RANDOM);
     }
     ::close(fd);
     return m;
@@ -288,7 +354,7 @@ Registry &registry()
     return *r;
 }
 
-std::shared_ptr<Mapping> shared_mapping(Registry &r, const std::string &path)
+std::shared_ptr<Mapping> shared_mapping(Registry &r, const std::string &path, bool read_ahead)
 {
     struct stat st;
     if (::stat(path.c_str(), &st) != 0) return nullptr;
@@ -297,7 +363,7 @@ std::shared_ptr<Mapping> shared_mapping(Registry &r, const std::string &path)
         auto m = it->second.lock();
         if (m && m->dev == st.st_dev && m->ino == st.st_ino && m->n == static_cast<std::size_t>(st.st_size)) return m;
     }
-    auto m = map_file(path);
+    auto m = map_file(path, read_ahead);
     if (m) r.mappings[path] = m;
     return m;
 }
@@ -314,8 +380,19 @@ std::shared_ptr<const LoadedIndex> load_generation(Registry &r, const std::strin
     li->options = g.options;
     li->access = g.access;
     li->keys = g.keys;
+    // Read the files ahead only when the ones not mapped yet fit in half of the memory this
+    // process may still fill: a node whose index is larger than its memory would otherwise read
+    // all of it once (and push out what searches use), only to drop most of it again.
+    std::uint64_t new_bytes = 0;
     for (auto &s : g.segs) {
-        auto m = shared_mapping(r, dir + "/" + seg_name(s.id));
+        const std::string path = dir + "/" + seg_name(s.id);
+        auto it = r.mappings.find(path);
+        struct stat st;
+        if ((it == r.mappings.end() || it->second.expired()) && ::stat(path.c_str(), &st) == 0) new_bytes += static_cast<std::uint64_t>(st.st_size);
+    }
+    const bool read_ahead = new_bytes <= available_memory() / 2;
+    for (auto &s : g.segs) {
+        auto m = shared_mapping(r, dir + "/" + seg_name(s.id), read_ahead);
         if (!m) throw std::runtime_error("cache of index " + index + ": segment file " + seg_name(s.id) + " is missing: run CALL vfts.load_all('" + index + "')");
         auto seg = std::make_shared<Segment>(m->p, m->n);
         if (seg->header().checksum != s.checksum)
@@ -340,6 +417,8 @@ std::shared_ptr<const LoadedIndex> load_generation(Registry &r, const std::strin
 }
 
 } // namespace
+
+std::uint64_t memory_available() { return available_memory(); }
 
 bool valid_index_name(const std::string &name)
 {

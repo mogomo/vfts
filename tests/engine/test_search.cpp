@@ -401,6 +401,106 @@ static void many_segments()
     }
 }
 
+// A split index (each segment searched by one node, statistics from all): the merged top k of
+// three nodes equals the top k of one node holding everything, bit for bit, with tombstones, a
+// live tail (searched by one node only) and masked documents; counts add up; every segment has
+// exactly one owner.
+static void split_nodes()
+{
+    const Corpus all = corpus(21, 900, 20);
+    Corpus parts[5];
+    int i = 0;
+    for (auto &kv : all) parts[(i++ * 7) % 11 % 5][kv.first] = kv.second;     // parts of different sizes
+    std::vector<std::shared_ptr<const std::string>> bytes;
+    std::vector<std::unique_ptr<Segment>> segs;
+    for (int p = 0; p < 5; ++p) { bytes.push_back(build_seg(parts[p], 40 + p)); segs.emplace_back(new Segment(bytes.back()->data(), bytes.back()->size())); }
+    std::vector<SegmentRef> refs;
+    for (int p = 0; p < 5; ++p) {
+        auto dead = std::make_shared<DocSet>();
+        dead->resize(segs[p]->n_docs());
+        for (std::uint32_t d = 3; d < segs[p]->n_docs(); d += 11) dead->set(d);
+        refs.push_back({segs[p].get(), dead, std::make_shared<DeadCounts>(compute_dead_counts(*segs[p], *dead))});
+    }
+    Corpus tail;
+    std::vector<std::int64_t> mask;
+    Rng r(22);
+    for (auto &kv : all) if (r.below(25) == 0) { tail[kv.first] = {"contract", VOCAB[r.below(NV)], "holmes"}; mask.push_back(kv.first); }
+    for (int k = 0; k < 8; ++k) tail[200000 + k] = {"indemnity", VOCAB[r.below(NV)]};
+    auto tail_bytes = build_seg(tail, -1);
+
+    const std::vector<std::string> nodes = {"v_node0002", "v_node0001", "v_node0003"};   // any order: sorted inside
+    std::vector<std::vector<bool>> own;
+    for (const std::string &n : nodes) own.push_back(split_owned(refs, nodes, n));
+    std::vector<std::uint64_t> bytes_of(nodes.size(), 0);
+    for (std::size_t si = 0; si < refs.size(); ++si) {
+        int owners = 0;
+        for (std::size_t n = 0; n < nodes.size(); ++n) if (own[n][si]) { ++owners; bytes_of[n] += refs[si].seg->bytes(); }
+        CHECK_EQ(owners, 1);
+    }
+    for (std::uint64_t b : bytes_of) CHECK(b > 0);      // five segments over three nodes: everyone has a share
+    bool threw = false;
+    try { split_owned(refs, nodes, "v_node0009"); } catch (const std::exception &) { threw = true; }
+    CHECK(threw);
+    // the dictionaries of the segments a node does not own are read ahead once: some bytes the first
+    // time, nothing the second time, nothing when the node owns every segment
+    {
+        std::vector<SegmentRef> v = refs;
+        for (std::size_t si = 0; si < v.size(); ++si) v[si].owned = own[0][si];
+        std::vector<SegmentRef> all = refs;
+        CHECK_EQ(split_prefetch_dictionaries(all), 0u);
+        const std::uint64_t first = split_prefetch_dictionaries(v);
+        CHECK(first > 0);
+        CHECK(first < [&] { std::uint64_t t = 0; for (std::size_t si = 0; si < v.size(); ++si) if (!v[si].owned) t += v[si].seg->bytes(); return t; }());
+        CHECK_EQ(split_prefetch_dictionaries(v), 0u);
+    }
+
+    auto searcher_of = [&](int node) {      // node -1: one node with everything
+        std::vector<SegmentRef> v = refs;
+        if (node >= 0) for (std::size_t si = 0; si < v.size(); ++si) v[si].owned = own[static_cast<std::size_t>(node)][si];
+        auto s = std::make_unique<Searcher>(aopts(), v);
+        s->mask(mask);
+        s->add_tail(tail_bytes);
+        if (node > 0) s->set_tail_owned(false);     // the first node searches the tail
+        return s;
+    };
+    std::vector<std::string> queries = {"contract*", "hol?es", "watson~1", "\"contract indemnity\"", "contract w/3 holmes"};
+    Rng rq(23);
+    for (int k = 0; k < 150; ++k) queries.push_back(rand_query(rq, 3));
+    int checked = 0;
+    for (const std::string &q : queries) {
+        for (MatchMode m : {MatchMode::Exact, MatchMode::Stem}) {
+            for (std::uint32_t k : {10u, 1000000u}) {
+                SearchOptions o;
+                o.match = m;
+                o.k = k;
+                auto one = searcher_of(-1);
+                const auto want = one->search(q, o);
+                const std::uint64_t want_n = one->count(q, o);
+                std::vector<Hit> got;
+                std::uint64_t got_n = 0;
+                for (int n = 0; n < static_cast<int>(nodes.size()); ++n) {
+                    auto s = searcher_of(n);
+                    for (const Hit &h : s->search(q, o)) got.push_back(h);
+                    got_n += s->count(q, o);
+                }
+                std::sort(got.begin(), got.end(), [](const Hit &a, const Hit &b) { return a.score != b.score ? a.score > b.score : a.doc_id < b.doc_id; });
+                if (got.size() > k) got.resize(k);
+                bool same = got.size() == want.size() && got_n == want_n;
+                for (std::size_t j = 0; same && j < got.size(); ++j) same = got[j].doc_id == want[j].doc_id && got[j].score == want[j].score;
+                if (!same) {
+                    ++failures;
+                    std::printf("FAIL split differs for %s (%s, k %u): %zu hits / count %llu, want %zu / %llu\n", q.c_str(),
+                                m == MatchMode::Stem ? "stem" : "exact", k, got.size(), static_cast<unsigned long long>(got_n), want.size(),
+                                static_cast<unsigned long long>(want_n));
+                }
+                ++checked;
+            }
+        }
+    }
+    std::printf("split: %d searches on 3 nodes equal one node (segment bytes per node %llu %llu %llu)\n", checked,
+                static_cast<unsigned long long>(bytes_of[0]), static_cast<unsigned long long>(bytes_of[1]), static_cast<unsigned long long>(bytes_of[2]));
+}
+
 // One segment of 200,000 documents, searched with 1 thread and with 8 (slices of the docnos):
 // the same hits and counts.
 static void slices()
@@ -577,6 +677,7 @@ int main()
 {
     single_segment();
     many_segments();
+    split_nodes();
     slices();
     batches();
     sloppy_phrase();

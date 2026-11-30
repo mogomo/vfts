@@ -1,4 +1,5 @@
 #include "search.h"
+#include "cache.h"
 #include "expand.h"
 #include "parallel.h"
 #include "postings.h"
@@ -12,6 +13,8 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <set>
+#include <mutex>
 #include <queue>
 #include <stdexcept>
 #include <chrono>
@@ -686,6 +689,7 @@ struct Searcher::Impl {
     std::vector<std::shared_ptr<DocSet>> own;   // unions made for this search
     std::vector<const DeadCounts *> dcs;
     std::vector<const std::vector<std::uint32_t> *> masked;
+    std::vector<bool> owned;                    // per segment: searched here (a split index: by its owner only)
     std::vector<Leaf> leaves;
     float cache[256];
     float boost;                // 1, or 1 + k1 with bm25='classic' (Elasticsearch's LegacyBM25Similarity)
@@ -699,8 +703,12 @@ struct Searcher::Impl {
             dead.push_back(s.combined_dead_[i].get());
             dcs.push_back(s.segs_[i].dead_counts.get());
             masked.push_back(&s.masked_[i]);
+            owned.push_back(s.segs_[i].owned);
         }
-        for (auto &t : s.tail_segs_) { segs.push_back(t.get()); dead.push_back(nullptr); dcs.push_back(nullptr); masked.push_back(&no_masked_docs); }
+        for (auto &t : s.tail_segs_) {
+            segs.push_back(t.get()); dead.push_back(nullptr); dcs.push_back(nullptr); masked.push_back(&no_masked_docs);
+            owned.push_back(s.tail_owned_);
+        }
         skip = dead;
         lf = o.doc_filter;
         if (o.exclude) {
@@ -1512,10 +1520,11 @@ struct Searcher::Impl {
     {
         std::vector<Task> t;
         std::uint64_t total = 0;
-        for (const Segment *s : segs) total += s->n_docs();
+        for (std::size_t si = 0; si < segs.size(); ++si) if (owned[si]) total += segs[si]->n_docs();
         const std::size_t threads = static_cast<std::size_t>(std::max(o.threads, 1));
         constexpr std::uint32_t MIN_SLICE = 16384, ALIGN = 8192;
         for (std::size_t si = 0; si < segs.size(); ++si) {
+            if (!owned[si]) continue;       // a split index: another node searches this segment
             const std::uint32_t nd = segs[si]->n_docs();
             std::uint64_t k = total ? (threads * static_cast<std::uint64_t>(nd) + total - 1) / total : 1;
             k = std::max<std::uint64_t>(1, std::min<std::uint64_t>(k, nd / MIN_SLICE));
@@ -1982,6 +1991,64 @@ std::vector<std::uint64_t> Searcher::count_many(const std::vector<std::string> &
 std::string Searcher::explain(const std::string &query, const SearchOptions &opts)
 {
     return to_string(parse_query(query, *analyzer_, opts.query));
+}
+
+std::vector<bool> split_owned(const std::vector<SegmentRef> &refs, std::vector<std::string> nodes, const std::string &me)
+{
+    std::sort(nodes.begin(), nodes.end());
+    nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+    const auto mine = std::find(nodes.begin(), nodes.end(), me);
+    if (mine == nodes.end()) throw std::runtime_error("split: this node (" + me + ") is not among the nodes of the split");
+    const std::size_t self = static_cast<std::size_t>(mine - nodes.begin());
+    std::vector<std::size_t> order(refs.size());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        const std::size_t ba = refs[a].seg->bytes(), bb = refs[b].seg->bytes();
+        if (ba != bb) return ba > bb;
+        return refs[a].seg->id() < refs[b].seg->id();
+    });
+    std::vector<std::uint64_t> load(nodes.size(), 0);
+    std::vector<bool> owned(refs.size(), false);
+    for (std::size_t i : order) {
+        const std::size_t to = static_cast<std::size_t>(std::min_element(load.begin(), load.end()) - load.begin());
+        load[to] += refs[i].seg->bytes();
+        owned[i] = to == self;
+    }
+    return owned;
+}
+
+std::uint64_t split_prefetch_dictionaries(const std::vector<SegmentRef> &refs)
+{
+    // the sections a search reads in a segment it does not own: the terms and their statistics
+    // (S_TERM_OFF .. S_STEM_TERMS lie one after the other in the file) and the stem groups' statistics
+    struct Range { const std::uint8_t *p; std::size_t n; };
+    static std::mutex mu;
+    static std::set<std::pair<std::int64_t, const void *>> done;     // (segment id, mapping): read ahead once
+    std::vector<Range> todo;
+    std::vector<std::pair<std::int64_t, const void *>> keys;
+    std::uint64_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> l(mu);
+        for (const SegmentRef &r : refs) {
+            if (r.owned || !r.seg || !r.seg->valid()) continue;
+            const SegmentHeader &h = r.seg->header();
+            const auto *base = reinterpret_cast<const std::uint8_t *>(&h);
+            const std::pair<std::int64_t, const void *> key(h.segment_id, base);
+            if (done.count(key)) continue;
+            const std::uint64_t from = h.off[S_TERM_OFF], to = h.off[S_STEM_TERMS] + h.len[S_STEM_TERMS];
+            if (to > r.seg->bytes() || from > to || h.off[S_GROUP_INFO] + h.len[S_GROUP_INFO] > r.seg->bytes()) continue;
+            todo.push_back({base, HEADER_BYTES});
+            todo.push_back({base + from, static_cast<std::size_t>(to - from)});
+            todo.push_back({base + h.off[S_GROUP_INFO], static_cast<std::size_t>(h.len[S_GROUP_INFO])});
+            bytes += HEADER_BYTES + (to - from) + h.len[S_GROUP_INFO];
+            keys.push_back(key);
+        }
+        // a node with less memory than these sections would push out its own segments for them
+        if (todo.empty() || bytes > memory_available() / 2) return 0;
+        for (const auto &k : keys) done.insert(k);
+    }
+    for (const Range &r : todo) prefetch_range(r.p, r.n);
+    return bytes;
 }
 
 } // namespace vfts

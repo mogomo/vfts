@@ -4,6 +4,8 @@
 //                [--bind 127.0.0.1] [--mode sql|serve]
 //                sql:   [--sessions 4] [--max-batch 32]
 //                serve: [--channels 1] [--workers 0] [--socket /tmp/vfts_broker.<port>.sock]
+//                       [--split <address>:<port>]   a split index: tserve on every node of the
+//                       subcluster connects to this address of the broker's node; answers merged
 //
 // Request:  POST /<index>/_search  {"query": "<vfts query>"[, "filter": "<filter>"][, "k": <n>]}   (HTTP/1.1, keep-alive)
 // Response: {"took": <ms>, "batch": <queries in the statement>, "hits": [{"id": <doc_id>, "score": <s>}, ...]}
@@ -45,6 +47,7 @@
 // The sessions are vsql processes (stdin / stdout pipes), so the broker needs no client library.
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -54,6 +57,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <stdexcept>
@@ -95,6 +99,7 @@ struct Config {
     bool docs_direct = false;       // serve, --docs direct: _mget read from the document store by the broker itself
     bool docs_input = false;        // serve, --docs input: tserve keeps the source table's documents (docs='input')
     std::string cache_dir;          // --cache-dir: the node cache directory (for --docs direct)
+    std::string split_listen;       // serve, --split <address>:<port>: a split index, tserve on every node connects here
 } cfg;
 
 // ------------------------------------------------------------------ small helpers
@@ -565,13 +570,27 @@ public:
 
 // ------------------------------------------------------------------ --mode serve
 
-// The Unix socket the tserve statements connect to; a statement presents its one-time token.
+// The Unix socket the tserve statements connect to; a statement presents its one-time token. For a
+// split index (--split) also a TCP address: the statement runs on every node of the subcluster,
+// and each node's part connects with the same token, so a token is expected that many times.
 class Acceptor {
-    int fd_ = -1;
+    int fd_ = -1, tcp_ = -1;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::map<std::string, int> arrived_;        // token -> connection
-    std::set<std::string> expected_;
+    std::map<std::string, std::vector<int>> arrived_;   // token -> connections
+    std::map<std::string, std::size_t> expected_;       // token -> connections still to come
+
+    void accept_loop(int lfd, bool tcp)
+    {
+        std::thread([this, lfd, tcp] {
+            for (;;) {
+                const int c = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (c < 0) continue;
+                if (tcp) { const int one = 1; ::setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); }
+                std::thread([this, c] { hello(c); }).detach();
+            }
+        }).detach();
+    }
 
 public:
     void start()
@@ -583,24 +602,38 @@ public:
         std::snprintf(a.sun_path, sizeof a.sun_path, "%s", cfg.socket_path.c_str());
         if (::bind(fd_, reinterpret_cast<sockaddr *>(&a), sizeof a) != 0 || ::listen(fd_, 64) != 0) { std::perror("unix socket"); std::exit(1); }
         ::chmod(cfg.socket_path.c_str(), 0600);      // only the database's OS user (the broker runs as it)
-        std::thread([this] {
-            for (;;) {
-                const int c = ::accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC);
-                if (c < 0) continue;
-                std::thread([this, c] { hello(c); }).detach();
-            }
-        }).detach();
+        accept_loop(fd_, false);
+        if (!cfg.split_listen.empty()) {
+            const std::size_t c = cfg.split_listen.rfind(':');
+            std::string host = cfg.split_listen.substr(0, c), port = cfg.split_listen.substr(c + 1);
+            if (host.size() > 2 && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
+            addrinfo hints{}, *ai = nullptr;
+            hints.ai_socktype = SOCK_STREAM;
+            hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV | AI_PASSIVE;
+            if (::getaddrinfo(host.c_str(), port.c_str(), &hints, &ai) != 0 || !ai) { std::fprintf(stderr, "--split %s: not a numeric address and port\n", cfg.split_listen.c_str()); std::exit(2); }
+            tcp_ = ::socket(ai->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            const int one = 1;
+            ::setsockopt(tcp_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            if (tcp_ < 0 || ::bind(tcp_, ai->ai_addr, ai->ai_addrlen) != 0 || ::listen(tcp_, 256) != 0) { std::perror("--split"); std::exit(1); }
+            ::freeaddrinfo(ai);
+            accept_loop(tcp_, true);
+        }
     }
-    void expect(const std::string &token) { std::lock_guard<std::mutex> l(mu_); expected_.insert(token); }
-    void forget(const std::string &token) { std::lock_guard<std::mutex> l(mu_); expected_.erase(token); auto it = arrived_.find(token); if (it != arrived_.end()) { ::close(it->second); arrived_.erase(it); } }
-    // the connection that presented token, or -1 after the timeout
-    int wait(const std::string &token, int seconds)
+    void expect(const std::string &token, std::size_t n = 1) { std::lock_guard<std::mutex> l(mu_); expected_[token] = n; }
+    void forget(const std::string &token)
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        expected_.erase(token);
+        auto it = arrived_.find(token);
+        if (it != arrived_.end()) { for (int c : it->second) ::close(c); arrived_.erase(it); }
+    }
+    // the n connections that presented token, or fewer after the timeout (the caller forgets them)
+    std::vector<int> wait(const std::string &token, std::size_t n, int seconds)
     {
         std::unique_lock<std::mutex> l(mu_);
-        if (!cv_.wait_for(l, std::chrono::seconds(seconds), [&] { return arrived_.count(token) > 0; })) return -1;
-        const int c = arrived_[token];
-        arrived_.erase(token);
-        expected_.erase(token);
+        cv_.wait_for(l, std::chrono::seconds(seconds), [&] { return arrived_[token].size() >= n; });
+        std::vector<int> c = arrived_[token];
+        if (c.size() >= n) { arrived_.erase(token); expected_.erase(token); }
         return c;
     }
 
@@ -613,9 +646,10 @@ private:
         static const std::string kHello = "VFTS1 ";   // tserve.cpp sends kHello + token
         const std::string tok = line.rfind(kHello, 0) == 0 ? line.substr(kHello.size()) : std::string();
         std::lock_guard<std::mutex> l(mu_);
-        if (tok.empty() || !expected_.count(tok)) { ::close(c); return; }   // unknown or used token
-        expected_.erase(tok);
-        arrived_[tok] = c;
+        auto it = tok.empty() ? expected_.end() : expected_.find(tok);
+        if (it == expected_.end() || it->second == 0) { ::close(c); return; }   // unknown or used token
+        --it->second;
+        arrived_[tok].push_back(c);
         cv_.notify_all();
     }
 } acceptor;
@@ -633,109 +667,163 @@ std::string random_token()
 }
 
 // One tserve statement in one session: requests are frames on its channel, answered in any order.
+// For a split index (--split) the statement runs on every node of the session's subcluster: each
+// node's part has its own connection, every request goes to all of them, and their answers are
+// merged into one (hits: the best k by score, then doc_id; counts: added up).
 class Channel {
     std::unique_ptr<Session> s_;
-    int fd_ = -1;
+    std::vector<int> fds_;
     std::mutex wmu_, mu_;
-    std::map<std::uint32_t, std::shared_ptr<Pending>> waiting_;
+    struct Gather {
+        std::shared_ptr<Pending> p;
+        std::vector<std::string> parts;     // per connection: its answer after the id (i32 n, then the items)
+        std::size_t got = 0;
+    };
+    std::map<std::uint32_t, Gather> waiting_;
     std::uint32_t next_ = 0;
-    std::thread reader_, stmt_;
+    std::vector<std::thread> readers_;
+    std::thread stmt_;
     std::atomic<bool> alive_{false};
     std::string error_;
 
     void fail_all(const std::string &why)
     {
-        std::map<std::uint32_t, std::shared_ptr<Pending>> w;
+        std::map<std::uint32_t, Gather> w;
         {
             std::lock_guard<std::mutex> l(mu_);
             w.swap(waiting_);
             if (error_.empty()) error_ = why;
         }
-        for (auto &x : w) x.second->finish(503, "{\"error\": \"" + json_escape(why) + "\"}");
+        for (auto &x : w) x.second.p->finish(503, "{\"error\": \"" + json_escape(why) + "\"}");
     }
 
-    void read_loop()
+    // One answer as tserve writes it: n (negative: an error message follows) and the items.
+    static void deliver(Pending &p, std::int32_t n, const char *d, std::size_t dl)
     {
+        if (n < 0) {
+            p.finish(400, "{\"error\": \"" + json_escape(std::string(d, dl)) + "\"}");
+        } else if (p.op >= 3) {
+            // documents: (i64 doc_id, f32 score, u32 length, text)
+            std::string body = p.op == 3 ? "{\"docs\": [" : "{\"hits\": [";
+            std::size_t q = 0;
+            char item[96];
+            for (std::int32_t i = 0; i < n && q + 16 <= dl; ++i) {
+                std::int64_t doc;
+                float sc;
+                std::uint32_t tl;
+                std::memcpy(&doc, d + q, 8);
+                std::memcpy(&sc, d + q + 8, 4);
+                std::memcpy(&tl, d + q + 12, 4);
+                if (p.op == 3) std::snprintf(item, sizeof item, "%s{\"id\": %lld, \"body\": \"", i ? ", " : "", static_cast<long long>(doc));
+                else std::snprintf(item, sizeof item, "%s{\"id\": %lld, \"score\": %.9g, \"body\": \"", i ? ", " : "", static_cast<long long>(doc), static_cast<double>(sc));
+                body += item;
+                json_append(body, d + q + 16, tl);
+                body += "\"}";
+                q += 16 + tl;
+            }
+            p.finish(200, body + "]}");
+        } else if (p.op != 0) {
+            // buckets: (u64 count, u16 length, value)
+            std::string body = p.op == 1 ? "{\"count\": " : "{\"buckets\": [";
+            std::size_t q = 0;
+            for (std::int32_t i = 0; i < n && q + 10 <= dl; ++i) {
+                std::uint64_t c;
+                std::uint16_t vl;
+                std::memcpy(&c, d + q, 8);
+                std::memcpy(&vl, d + q + 8, 2);
+                const std::string v(d + q + 10, std::min<std::size_t>(vl, dl - q - 10));
+                q += 10 + vl;
+                if (p.op == 1) body += std::to_string(c);
+                else body += std::string(i ? ", " : "") + "{\"value\": \"" + json_escape(v) + "\", \"count\": " + std::to_string(c) + "}";
+            }
+            if (p.op == 1 && n == 0) body += "0";
+            body += p.op == 1 ? "}" : "]}";
+            p.finish(200, std::move(body));
+        } else {
+            std::string body = "{\"hits\": [";
+            char item[96];
+            for (std::int32_t i = 0; i < n && 12 * static_cast<std::size_t>(i) + 12 <= dl; ++i) {
+                std::int64_t doc;
+                float sc;
+                std::memcpy(&doc, d + 12 * static_cast<std::size_t>(i), 8);
+                std::memcpy(&sc, d + 12 * static_cast<std::size_t>(i) + 8, 4);
+                std::snprintf(item, sizeof item, "%s{\"id\": %lld, \"score\": %.9g}", i ? ", " : "", static_cast<long long>(doc), static_cast<double>(sc));
+                body += item;
+            }
+            body += "]}";
+            p.finish(200, std::move(body));
+        }
+    }
+
+    // The answers of every node to one request as one answer (one node: its own).
+    static void merge_deliver(Gather &g)
+    {
+        Pending &p = *g.p;
+        auto n_of = [](const std::string &a) { std::int32_t n = 0; if (a.size() >= 4) std::memcpy(&n, a.data(), 4); return n; };
+        if (g.parts.size() == 1) { deliver(p, n_of(g.parts[0]), g.parts[0].data() + 4, g.parts[0].size() - 4); return; }
+        for (const std::string &a : g.parts)
+            if (n_of(a) < 0) { deliver(p, n_of(a), a.data() + 4, a.size() - 4); return; }      // a node's error
+        if (p.op == 0) {
+            std::vector<std::pair<std::int64_t, float>> hits;
+            for (const std::string &a : g.parts)
+                for (std::int32_t i = 0; i < n_of(a) && 4 + 12 * static_cast<std::size_t>(i) + 12 <= a.size(); ++i) {
+                    std::int64_t doc;
+                    float sc;
+                    std::memcpy(&doc, a.data() + 4 + 12 * static_cast<std::size_t>(i), 8);
+                    std::memcpy(&sc, a.data() + 4 + 12 * static_cast<std::size_t>(i) + 8, 4);
+                    hits.emplace_back(doc, sc);
+                }
+            // the order of one node with everything: score, then doc_id (search.cpp)
+            std::sort(hits.begin(), hits.end(), [](const auto &x, const auto &y) { return x.second != y.second ? x.second > y.second : x.first < y.first; });
+            const std::size_t k = static_cast<std::size_t>(p.k > 0 ? p.k : cfg.k);
+            if (hits.size() > k) hits.resize(k);
+            std::string items;
+            for (const auto &h : hits) { items.append(reinterpret_cast<const char *>(&h.first), 8); items.append(reinterpret_cast<const char *>(&h.second), 4); }
+            deliver(p, static_cast<std::int32_t>(hits.size()), items.data(), items.size());
+        } else if (p.op == 1) {
+            std::uint64_t total = 0;
+            for (const std::string &a : g.parts)
+                if (n_of(a) > 0 && a.size() >= 12) { std::uint64_t c; std::memcpy(&c, a.data() + 4, 8); total += c; }
+            std::string items(reinterpret_cast<const char *>(&total), 8);
+            items.append(2, '\0');
+            deliver(p, 1, items.data(), items.size());
+        } else {
+            p.finish(400, "{\"error\": \"not served for a split index in this version (counts by a value, gets, fetch)\"}");
+        }
+    }
+
+    void read_loop(std::size_t j)
+    {
+        const int fd = fds_[j];
         std::string buf;
         char tmp[65536];
         for (;;) {
-            const ssize_t r = ::recv(fd_, tmp, sizeof tmp, 0);
+            const ssize_t r = ::recv(fd, tmp, sizeof tmp, 0);
             if (r <= 0) break;
             buf.append(tmp, static_cast<std::size_t>(r));
             std::size_t at = 0;
             while (buf.size() - at >= 12) {
                 std::uint32_t len, id;
-                std::int32_t n;
                 std::memcpy(&len, buf.data() + at, 4);
                 if (buf.size() - at < 4 + static_cast<std::size_t>(len)) break;
                 std::memcpy(&id, buf.data() + at + 4, 4);
-                std::memcpy(&n, buf.data() + at + 8, 4);
-                std::shared_ptr<Pending> p;
+                Gather done;
+                bool complete = false;
                 {
                     std::lock_guard<std::mutex> l(mu_);
                     auto it = waiting_.find(id);
-                    if (it != waiting_.end()) { p = it->second; waiting_.erase(it); }
-                }
-                if (p) {
-                    if (n < 0) {
-                        p->finish(400, "{\"error\": \"" + json_escape(buf.substr(at + 12, len - 8)) + "\"}");
-                    } else if (p->op >= 3) {
-                        // documents: (i64 doc_id, f32 score, u32 length, text)
-                        std::string body = p->op == 3 ? "{\"docs\": [" : "{\"hits\": [";
-                        std::size_t q = at + 12;
-                        char item[96];
-                        for (std::int32_t i = 0; i < n && q + 16 <= at + 4 + len; ++i) {
-                            std::int64_t doc;
-                            float sc;
-                            std::uint32_t tl;
-                            std::memcpy(&doc, buf.data() + q, 8);
-                            std::memcpy(&sc, buf.data() + q + 8, 4);
-                            std::memcpy(&tl, buf.data() + q + 12, 4);
-                            if (p->op == 3) std::snprintf(item, sizeof item, "%s{\"id\": %lld, \"body\": \"", i ? ", " : "", static_cast<long long>(doc));
-                            else std::snprintf(item, sizeof item, "%s{\"id\": %lld, \"score\": %.9g, \"body\": \"", i ? ", " : "", static_cast<long long>(doc), static_cast<double>(sc));
-                            body += item;
-                            json_append(body, buf.data() + q + 16, tl);
-                            body += "\"}";
-                            q += 16 + tl;
-                        }
-                        p->finish(200, body + "]}");
-                    } else if (p->op != 0) {
-                        // buckets: (u64 count, u16 length, value)
-                        std::string body = p->op == 1 ? "{\"count\": " : "{\"buckets\": [";
-                        std::size_t q = at + 12;
-                        for (std::int32_t i = 0; i < n && q + 10 <= at + 4 + len; ++i) {
-                            std::uint64_t c;
-                            std::uint16_t vl;
-                            std::memcpy(&c, buf.data() + q, 8);
-                            std::memcpy(&vl, buf.data() + q + 8, 2);
-                            const std::string v = buf.substr(q + 10, vl);
-                            q += 10 + vl;
-                            if (p->op == 1) body += std::to_string(c);
-                            else body += std::string(i ? ", " : "") + "{\"value\": \"" + json_escape(v) + "\", \"count\": " + std::to_string(c) + "}";
-                        }
-                        if (p->op == 1 && n == 0) body += "0";
-                        body += p->op == 1 ? "}" : "]}";
-                        p->finish(200, std::move(body));
-                    } else {
-                        std::string body = "{\"hits\": [";
-                        char item[96];
-                        for (std::int32_t i = 0; i < n; ++i) {
-                            std::int64_t doc;
-                            float sc;
-                            std::memcpy(&doc, buf.data() + at + 12 + 12 * static_cast<std::size_t>(i), 8);
-                            std::memcpy(&sc, buf.data() + at + 20 + 12 * static_cast<std::size_t>(i), 4);
-                            std::snprintf(item, sizeof item, "%s{\"id\": %lld, \"score\": %.9g}", i ? ", " : "", static_cast<long long>(doc), static_cast<double>(sc));
-                            body += item;
-                        }
-                        body += "]}";
-                        p->finish(200, std::move(body));
+                    if (it != waiting_.end()) {
+                        it->second.parts[j] = buf.substr(at + 8, len - 4);
+                        if (++it->second.got == fds_.size()) { done = std::move(it->second); waiting_.erase(it); complete = true; }
                     }
                 }
+                if (complete) merge_deliver(done);
                 at += 4 + len;
             }
             buf.erase(0, at);
         }
         alive_ = false;
+        for (int f : fds_) ::shutdown(f, SHUT_RDWR);       // one part ended: the whole statement ends
         fail_all("the vfts.tserve statement ended");
     }
 
@@ -743,6 +831,7 @@ public:
     Channel(const std::string &index, const std::string &user, const std::string &password)
     {
         s_.reset(new Session(user, password));
+        const bool split = !cfg.split_listen.empty();
         std::string from = cfg.schema + "." + index + "_" + cfg.view;
         if (cfg.docs_input) {
             // the view's rows and the source table's documents ('S' rows), read in this user's session
@@ -756,13 +845,31 @@ public:
             if (src.empty()) throw std::runtime_error("index " + index + " not found in vfts.indexes");
             from = "(SELECT * FROM " + from + " UNION ALL SELECT NULL, NULL, " + idc + ", " + txc + ", NULL, 'S', NULL FROM " + src + ") v";
         }
+        // a split index: the nodes of this session's subcluster (vfts.tnode runs on each of them)
+        std::string nodes;
+        std::size_t parts = 1;
+        if (split) {
+            std::vector<std::string> lines;
+            s_->run("SELECT node_name FROM (SELECT vfts.tnode(k) OVER(PARTITION NODES) FROM vfts.probe) n ORDER BY 1;", lines);
+            for (const std::string &l : lines) if (!l.empty() && l.find("ERROR") == std::string::npos) nodes += (nodes.empty() ? "" : ",") + l;
+            parts = static_cast<std::size_t>(std::count(nodes.begin(), nodes.end(), ',')) + (nodes.empty() ? 0 : 1);
+            if (parts == 0) throw std::runtime_error("--split: the nodes of this session's subcluster could not be read");
+        }
         const std::string token = random_token();
-        acceptor.expect(token);
-        std::string sql = "SELECT /*+LABEL(vfts_broker_serve)*/ served FROM (SELECT vfts.tserve(* USING PARAMETERS index=" + sql_lit(index) +
-                          ", endpoint=" + sql_lit(cfg.socket_path) + ", token=" + sql_lit(token) + ", workers=" + std::to_string(cfg.workers) +
-                          ", k=" + std::to_string(cfg.k) + (cfg.docs_input ? ", docs='input'" : "");
+        acceptor.expect(token, parts);
+        const std::string endpoint = split ? "tcp:" + cfg.split_listen : cfg.socket_path;
+        std::string sql = "SELECT /*+LABEL(vfts_broker_serve)*/ served FROM (SELECT vfts.tserve(" + std::string(split ? "r.*" : "*") +
+                          " USING PARAMETERS index=" + sql_lit(index) + ", endpoint=" + sql_lit(endpoint) + ", token=" + sql_lit(token) +
+                          ", workers=" + std::to_string(cfg.workers) + ", k=" + std::to_string(cfg.k) + (cfg.docs_input ? ", docs='input'" : "") +
+                          (split ? ", split_nodes=" + sql_lit(nodes) : "");
         for (const std::string &p : cfg.params) sql += ", " + p;
-        sql += ") OVER() FROM " + from + ") r;";
+        // split: every node reads the view's rows (broadcast to the one row per node of vfts.tnode;
+        // SYNTACTIC_JOIN keeps that row the inner side, as the loads do, docs/design.md)
+        if (split)
+            sql += ") OVER(PARTITION NODES) FROM (SELECT /*+SYNTACTIC_JOIN*/ s.* FROM " + from + " s CROSS JOIN /*+DISTRIB(B,L)*/ "
+                   "(SELECT vfts.tnode(k) OVER(PARTITION NODES) FROM vfts.probe) p) r) x;";
+        else
+            sql += ") OVER() FROM " + from + ") r;";
         // the statement runs until the channel closes; its output (or its error) comes at the end
         stmt_ = std::thread([this, sql] {
             std::vector<std::string> lines;
@@ -772,29 +879,43 @@ public:
             std::lock_guard<std::mutex> l(mu_);
             if (error_.empty()) error_ = err.empty() ? "the vfts.tserve statement ended" : err;
         });
-        fd_ = acceptor.wait(token, cfg.docs_input ? 1800 : 60);     // --docs input: the statement reads every document first
-        if (fd_ < 0) {
+        fds_ = acceptor.wait(token, parts, cfg.docs_input ? 1800 : 60);     // --docs input: the statement reads every document first
+        if (fds_.size() < parts) {
+            for (int f : fds_) ::shutdown(f, SHUT_RDWR);
             acceptor.forget(token);
+            fds_.clear();
             stmt_.detach();
             std::lock_guard<std::mutex> l(mu_);
-            throw std::runtime_error(error_.empty() ? "vfts.tserve did not connect" : error_);
+            throw std::runtime_error(error_.empty() ? "vfts.tserve did not connect (" + std::to_string(parts) + " part(s) expected)" : error_);
         }
         alive_ = true;
-        reader_ = std::thread([this] { read_loop(); });
+        for (std::size_t j = 0; j < fds_.size(); ++j) readers_.emplace_back([this, j] { read_loop(j); });
     }
-    ~Channel() { if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR); if (reader_.joinable()) reader_.join(); if (stmt_.joinable()) stmt_.join(); if (fd_ >= 0) ::close(fd_); }
+    ~Channel()
+    {
+        for (int f : fds_) ::shutdown(f, SHUT_RDWR);
+        for (auto &t : readers_) if (t.joinable()) t.join();
+        if (stmt_.joinable()) stmt_.join();
+        for (int f : fds_) ::close(f);
+    }
 
     bool alive() const { return alive_; }
     std::string error() { std::lock_guard<std::mutex> l(mu_); return error_; }
 
     void submit(const std::shared_ptr<Pending> &p)
     {
+        if (fds_.size() > 1 && p->op >= 2) {      // their answers cannot be merged here yet
+            p->finish(400, "{\"error\": \"not served for a split index in this version (counts by a value, gets, fetch)\"}");
+            return;
+        }
         std::uint32_t id;
         {
             std::lock_guard<std::mutex> l(mu_);
             if (!alive_) { p->finish(503, "{\"error\": \"" + json_escape(error_) + "\"}"); return; }
             id = next_++;
-            waiting_[id] = p;
+            Gather &g = waiting_[id];
+            g.p = p;
+            g.parts.assign(fds_.size(), std::string());
         }
         std::string payload;
         if (p->op == 0 && p->filter.empty() && p->k == 0) {
@@ -818,11 +939,13 @@ public:
         std::memcpy(&f[4], &id, 4);
         f += payload;
         std::lock_guard<std::mutex> l(wmu_);
-        std::size_t off = 0;
-        while (off < f.size()) {
-            const ssize_t w = ::send(fd_, f.data() + off, f.size() - off, MSG_NOSIGNAL);
-            if (w <= 0) { ::shutdown(fd_, SHUT_RDWR); return; }      // the reader fails the waiting requests
-            off += static_cast<std::size_t>(w);
+        for (int fd : fds_) {       // the same request to every part (one part unless the index is split)
+            std::size_t off = 0;
+            while (off < f.size()) {
+                const ssize_t w = ::send(fd, f.data() + off, f.size() - off, MSG_NOSIGNAL);
+                if (w <= 0) { ::shutdown(fd, SHUT_RDWR); return; }      // its reader fails the waiting requests
+                off += static_cast<std::size_t>(w);
+            }
         }
     }
 };
@@ -1214,6 +1337,11 @@ int main(int argc, char **argv)
     cfg.docs_input = docs_mode == "input";
     if (cfg.docs_input && !cfg.serve) { std::fprintf(stderr, "--docs input needs --mode serve\n"); return 2; }
     cfg.cache_dir = opt(argc, argv, "--cache-dir", "");
+    cfg.split_listen = opt(argc, argv, "--split", "");
+    if (!cfg.split_listen.empty() && (!cfg.serve || cfg.docs_input || cfg.docs_direct || cfg.split_listen.rfind(':') == std::string::npos)) {
+        std::fprintf(stderr, "--split <numeric address>:<port> needs --mode serve (and not --docs input or direct)\n");
+        return 2;
+    }
     if (cfg.docs_direct && (!cfg.serve || cfg.cache_dir.empty() || cfg.cache_dir[0] != '/')) {
         std::fprintf(stderr, "--docs direct needs --mode serve and --cache-dir <the node cache directory>\n");
         return 2;

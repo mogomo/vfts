@@ -82,7 +82,25 @@ struct SegmentRef {
     const Segment *seg = nullptr;
     std::shared_ptr<const DocSet> dead;             // may be null: nothing deleted
     std::shared_ptr<const DeadCounts> dead_counts;  // required when dead is set
+    // false: the segment counts for the index's statistics (df, N, lengths, a pattern's terms:
+    // read from its dictionary), but its documents are searched by another node (a split index,
+    // split_owned()); its postings are not read here
+    bool owned = true;
 };
+
+// The segments one node searches of a split index: each segment has one owner among `nodes`,
+// largest segments first (ties: lower segment id), each to the node with the fewest bytes so far
+// (ties: the node first in name order). Every node computes the same owners from the same
+// generation and node list. Throws when `me` is not in `nodes`.
+std::vector<bool> split_owned(const std::vector<SegmentRef> &refs, std::vector<std::string> nodes, const std::string &me);
+
+// A split index: the node reads, for every segment it does not own, the dictionary sections that its
+// searches use there (the header, terms, term statistics, stem groups) ahead, once per segment and
+// process, when they fit in half of the memory it may still fill. Every search of the node looks up
+// its terms in every segment (the statistics stay the whole index's) and never reads the other
+// segments' postings, so these sections are what a cold node would otherwise read page by page.
+// Returns the bytes asked for (0: nothing new, or they do not fit).
+std::uint64_t split_prefetch_dictionaries(const std::vector<SegmentRef> &refs);
 
 // DeadCounts of a segment for a set of deleted docnos (scans every posting list once).
 DeadCounts compute_dead_counts(const Segment &seg, const DocSet &dead);
@@ -109,6 +127,9 @@ public:
     void mask(const std::vector<std::int64_t> &doc_ids);
     // A segment of documents analyzed at query time (the live tail), searched beside the others.
     void add_tail(std::shared_ptr<const std::string> segment_bytes);
+    // A split index: false when another node searches the live tail's documents (they still
+    // count for the statistics). Call before the first search.
+    void set_tail_owned(bool owned) { tail_owned_ = owned; }
 
     std::vector<Hit> search(const std::string &query, const SearchOptions &opts);
     std::uint64_t count(const std::string &query, const SearchOptions &opts);
@@ -151,6 +172,7 @@ private:
     std::vector<std::shared_ptr<DocSet>> combined_dead_; // per segment: tombstones + masked
     CollectionStats stats_;
     bool prepared_ = false;
+    bool tail_owned_ = true;
     std::unique_ptr<Analyzer> analyzer_;
 };
 

@@ -125,8 +125,9 @@ tv=$(q "SELECT version || ' (' || build || ', ICU ' || icu || ')' FROM (SELECT v
 [ -n "$tv" ] || die "vfts.tversion() did not answer"
 ok "vfts $tv"
 out=$(EX_SCHEMA=vfts_selftest EX_INDEX=vfts_selftest timeout 600 scripts/examples.sh 2>&1); rc=$?
-if [ $rc -ne 0 ] || grep -qE "ERROR|FATAL|could not connect|server closed" <<< "$out"; then
-    printf '%s\n' "$out" | grep -B3 -E "ERROR|FATAL|could not connect|server closed" | head -20
+# an error the examples show on purpose (a refusal) ends with [expected]; any other one fails
+if [ $rc -ne 0 ] || grep -vF "[expected]" <<< "$out" | grep -qE "ERROR|FATAL|could not connect|server closed"; then
+    printf '%s\n' "$out" | grep -vF "[expected]" | grep -B3 -E "ERROR|FATAL|could not connect|server closed" | head -20
     [ $rc -eq 124 ] && die "the examples did not finish in 10 minutes"
     [ $rc -eq 3 ] && die "the schema or index vfts_selftest exists and was not made by vfts: not touched"
     die "the examples failed (exit $rc; above)"
